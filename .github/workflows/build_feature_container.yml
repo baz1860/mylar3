@@ -41,6 +41,11 @@ jobs:
               sed -i "s@commits/nightly@commits/${{github.ref_name}}@g" Dockerfile
               sed -i "/requirements.txt/a\ \ pip install --no-cache-dir --find-links https://wheel-index.linuxserver.io/alpine-3.23/ debugpy && \\\\" Dockerfile
               sed -i "/EXPOSE 8090/aEXPOSE 5678" Dockerfile
+              # ComicTagger is installed from git and builds PyICU: add git, ICU headers and pkgconf to
+              # the build dependencies, and the ICU runtime libraries to the runtime packages
+              sed -i 's/^    build-base \\$/    build-base \\\n    git \\\n    icu-dev \\\n    pkgconf \\/' Dockerfile
+              sed -i 's/^    jpeg \\$/    icu-libs \\\n    jpeg \\/' Dockerfile
+              grep -q '^    git \\$' Dockerfile && grep -q '^    icu-libs \\$' Dockerfile
               sed -i "s@python3 /app/mylar3/Mylar.py@python3 -m debugpy --listen 0.0.0.0:5678 /app/mylar3/Mylar.py@g" ./root/etc/s6-overlay/s6-rc.d/svc-mylar3/run
 
           - name: Log in to the Container registry
