@@ -283,6 +283,11 @@
                                    <input type="text" placeholder="None" onfocus="if(this.value==this.defaultValue) this.value='$config["comicvine_api"]}';" name="comicvine_api" id="comicvine_api" value="${config['comicvine_api']}" title="get one for free @ https://comicvine.gamespot.com/api" size="40">
                                    <small>specify your own CV API key here </small>
                                 </div>
+                                <div class="row">
+                                   <label>ComicVine API URL</label>
+                                   <input type="text" placeholder="https://comicvine.gamespot.com/api/" name="comicvine_url" id="comicvine_url" value="${config['comicvine_url']}" size="40" title="ComicVine API base URL, or a ComicVine-compatible mirror">
+                                   <small>leave as the ComicVine default unless you use a ComicVine-compatible mirror (it needs that mirror's own API key above)</small>
+                                </div>
 
                                 <div class="row">
                                     <div class="row checkbox">
@@ -350,8 +355,8 @@
                                   </div>
                                   <div class="row">
                                       <label>Search delay</label>
-                                      <input type="text" name="search_delay" value="${config['search_delay']}" size="4" />mins
-                                      <small>The amount of time to wait between each search request (minimum is 1 min)</small>
+                                      <input type="text" name="search_delay" value="${config['search_delay']}" size="4" />secs
+                                      <small>Time to wait between search requests to the same provider (minimum is 30 secs)</small>
                                   </div>
                             </div>
                          </fieldset>
@@ -905,6 +910,11 @@
                                                 <input type="checkbox" id="ddl_prefer_upscaled" name="ddl_prefer_upscaled" value="1" ${config['ddl_prefer_upscaled']} /><label>Prefer HD-Upscale/HD-Digital <small>(if available></small></label>
                                            </div>
                                        </div>
+                                       <div class="row">
+                                           <label>Simultaneous Downloads</label>
+                                           <input type="number" name="ddl_concurrency" id="ddl_concurrency" value="${config['ddl_concurrency']}" min="1" max="5" style="width:4em">
+                                           <small>built-in downloader only (1-5) - never more than one at a time from the same host. Takes effect after a restart.</small>
+                                       </div>
                                        <div class="row checkbox left clearfix">
                                             <input type="checkbox" id="jd2_enable" onclick="initConfigCheckbox($(this));" name="jd2_enable" value="1" ${config['jd2_enable']} /><label>Send to JDownloader2</label>
                                        </div>
@@ -920,7 +930,17 @@
                                                     <input type="text" name="jd2_dest_dir" id="jd2_dest_dir" value="${config['jd2_dest_dir']}" size="30">
                                                     <small>absolute JD2 destination directory</small>
                                                 </div>
+                                                <div class="row">
+                                                    <label>Local Path</label>
+                                                    <input type="text" name="jd2_local_dir" id="jd2_local_dir" value="${config['jd2_local_dir']}" size="30">
+                                                    <small>the Download Path as Mylar sees it (leave blank if JD2 runs on the same machine)</small>
+                                                </div>
                                            </div>
+                                       </div>
+                                       <div class="row">
+                                           <label>PixelDrain API Key</label>
+                                           <input type="password" name="pixeldrain_api_key" id="pixeldrain_api_key" value="${config['pixeldrain_api_key']}" size="30">
+                                           <small>optional - avoids free-tier speed limits &amp; captchas (when using JD2, add the key as a pixeldrain account in JD2 as well)</small>
                                        </div>
                                        %if mylar.EXT_SERVER:
                                        <div class="row checkbox left clearfix">
@@ -1382,6 +1402,18 @@
                                                                      selected = ''
                                                              %>
                                                             <option value="${notes_f}" ${selected}>${notes_f}</option>
+                                                         %endfor
+                                                       </select></span>
+                                                        <br/><span title="Mylar's database: tags every download with no ComicVine call (no credits or characters). ComicVine: a full tag through ComicTagger, one ComicVine call per issue. Manual tagging always uses ComicVine."><label>Tag downloads from</label>
+                                                        <select name="ct_tag_source">
+                                                         %for src_v, src_l in [('local', "Mylar's database (no ComicVine calls)"), ('comicvine', 'ComicVine (one call per issue)')]:
+                                                             <%
+                                                                 if src_v == mylar.CONFIG.CT_TAG_SOURCE:
+                                                                     selected = 'selected'
+                                                                 else:
+                                                                     selected = ''
+                                                             %>
+                                                            <option value="${src_v}" ${selected}>${src_l}</option>
                                                          %endfor
                                                        </select></span>
                                                     </div>

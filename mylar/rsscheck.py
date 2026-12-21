@@ -17,7 +17,7 @@ import os, sys
 import re
 import feedparser
 import requests
-import cfscrape
+from mylar import cfcompat as cfscrape
 import urllib.parse
 from . import ftpsshup
 from datetime import datetime, timedelta
@@ -308,7 +308,7 @@ def torrents(pickfeed=None, seriesname=None, issue=None, feedinfo=None):
                         #    pdate+=timedelta(hours=int(dt[20:22]), minutes=int(dt[23:]))
                         #elif dt[19]=='-':
                         #    pdate-=timedelta(hours=int(dt[20:22]), minutes=int(dt[23:]))
-                    except:
+                    except Exception:
                         pdate = feedme.entries[i].updated
 
                     feeddata.append({
@@ -339,7 +339,7 @@ def torrents(pickfeed=None, seriesname=None, issue=None, feedinfo=None):
 
                     try:
                         justdigits = feedme.entries[i].torrent_contentlength
-                    except:
+                    except Exception:
                         justdigits = '0'
 
                     seeddigits = 0
@@ -391,84 +391,105 @@ def torrents(pickfeed=None, seriesname=None, issue=None, feedinfo=None):
         return torinfo
     return
 
-def ddl(forcerss=False):
-    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 6.1; WOW64; rv:40.0) Gecko/20100101 Firefox/40.1'}
-    ddl_feed = 'https://getcomics.info/feed/'
-    try:
-        r = requests.get(ddl_feed, verify=True, headers=headers, timeout=30)
-    except Exception as e:
-        #need to handle timeouts / downtime here
-        logger.warn('Error fetching RSS Feed Data from DDL: %s' % (e))
-        return False
-    else:
-        if r.status_code != 200:
-            #typically 403 will not return results, but just catch anything other than a 200
-            if r.status_code == 503:
-                logger.warn('[ERROR - Cloudflare is probably active] Status code returned: %s' % r.status_code)
-            else:
-                logger.warn('[ERROR] Status code returned: %s' % r.status_code)
-            return False
+DDL_FEED_MAX_PAGES = 5
 
-    feedme = feedparser.parse(r.content)
+
+def parse_ddl_feed(content):
+    """Turn one page of the GetComics RSS feed into rssdb rows."""
+    feedme = feedparser.parse(content)
     results = []
     for entry in feedme.entries:
         soup = BeautifulSoup(entry.summary, 'html.parser')
-        orig_find = soup.find("p", {"style": "text-align: center;"})
+        header = soup.find("p", {"style": "text-align: center;"})
 
         # Non-comic posts don't have the centered header of data so can be skipped
-        if orig_find is None:
+        if header is None:
             continue
 
-        i = 0
-        option_find = orig_find
-        while True: #i <= 10:
-            prev_option = option_find
-            option_find = option_find.findNext(text=True)
-            if 'Year' in option_find:
-                year = option_find.findNext(text=True)
-                year = re.sub(r'\|', '', year).strip()
-            else:
-               if 'Size' in prev_option:
-                   size = option_find #.findNext(text=True)
-                   if '- MB' in size: size = '0 MB'
-                   possible_more = orig_find.next_sibling
-                   break
-        i+=1
+        size_match = re.search(r'Size\s*:\s*\|?\s*([\d.,]+)\s*([KMGT]B)', header.get_text(' | '), re.I)
+        if size_match is None:
+            # '- MB' (unknown size) or no size at all
+            tsize = 0
+        else:
+            tsize = helpers.human2bytes(size_match.group(1).replace(',', '') + size_match.group(2)[0].upper())
 
-        link = entry.link
-        title = entry.title
         updated = entry.updated
         if updated.endswith('+0000'):
             updated = updated[:-5].strip()
         tmpid = entry.id
-        id = tmpid[tmpid.find('=')+1:]
-        if 'KB' in size:
-            szform = 'KB'
-            sz = 'K'
-        elif 'GB' in size:
-            szform = 'GB'
-            sz = 'G'
-        elif 'MB' in size:
-            szform = 'MB'
-            sz = 'M'
-        elif 'TB' in size:
-            szform = 'TB'
-            sz = 'T'
-        tsize = helpers.human2bytes(re.sub('[^0-9]', '', size).strip() + sz)
 
         #link can be referenced with the ?p=id url
-        results.append({'Title':   title,
+        results.append({'Title':   entry.title,
                         'Size':    tsize,
-                        'Link':    id,
+                        'Link':    tmpid[tmpid.find('=')+1:],
                         'Site':    'DDL(GetComics)',
                         'Pubdate': updated})
+    return results
 
-    logger.info('[DDL][RSS-RESULTS] %s' % (results,))
+
+def _ddl_known_links(links):
+    if not links:
+        return set()
+    myDB = db.DBConnection()
+    rows = myDB.select("SELECT Link FROM rssdb WHERE Site='DDL(GetComics)' AND Link IN (%s)" % ','.join('?' * len(links)), list(links))
+    return {r['Link'] for r in rows}
+
+
+def ddl(forcerss=False):
+    # The feed only carries the newest dozen posts, which a busy release day
+    # pushes through faster than the RSS interval, so keep reading older pages
+    # until one overlaps what's already stored.
+    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 6.1; WOW64; rv:40.0) Gecko/20100101 Firefox/40.1'}
+    ddl_feed = '%s/feed/' % mylar.GC_URL.rstrip('/')
+    results = []
+    new_links = []
+    for page in range(1, DDL_FEED_MAX_PAGES + 1):
+        params = {'paged': page} if page > 1 else None
+        try:
+            r = requests.get(ddl_feed, params=params, verify=True, headers=headers, timeout=30)
+        except Exception as e:
+            #need to handle timeouts / downtime here
+            logger.warn('Error fetching RSS Feed Data from DDL: %s' % (e))
+            break
+        if r.status_code != 200:
+            #typically 403 will not return results, but just catch anything other than a 200
+            if r.status_code == 503:
+                logger.warn('[ERROR - Cloudflare is probably active] Status code returned: %s' % r.status_code)
+            elif page > 1 and r.status_code == 404:
+                pass  # ran off the end of the feed
+            else:
+                logger.warn('[ERROR] Status code returned: %s' % r.status_code)
+            break
+
+        page_results = parse_ddl_feed(r.content)
+        known = _ddl_known_links([x['Link'] for x in page_results])
+        results.extend(page_results)
+        new_links.extend(x['Link'] for x in page_results if x['Link'] not in known)
+        if not page_results or known:
+            break
+        if page < DDL_FEED_MAX_PAGES:
+            logger.fdebug('[RSS][DDL] Page %s of the feed is all new posts - reading the next page too.' % page)
+            time.sleep(2)
+
+    logger.fdebug('[DDL][RSS-RESULTS] %s' % (results,))
     if len(results) >0:
         logger.info('[RSS][DDL] %s entries have been indexed and are now going to be stored for caching.' % len(results))
         rssdbupdate(results, len(results), 'ddl')
-
+        _clear_misses_for_new_posts(new_links)
     return
+
+
+def _clear_misses_for_new_posts(links):
+    # A new GetComics post for a series means its earlier "not found" results
+    # may be stale (packs and TPBs especially), so let those issues be searched live again.
+    if not links:
+        return
+    myDB = db.DBConnection()
+    rows = myDB.select("SELECT DISTINCT ComicName FROM rssdb WHERE Site='DDL(GetComics)' AND ComicName IS NOT NULL AND Link IN (%s)"
+                       % ','.join('?' * len(links)), list(links))
+    for row in rows:
+        myDB.action("DELETE FROM ddl_misscache WHERE ComicID IN (SELECT ComicID FROM comics WHERE ComicName=? COLLATE NOCASE)",
+                    [row['ComicName']])
 
 def nzbs(provider=None, forcerss=False):
 
@@ -479,7 +500,7 @@ def nzbs(provider=None, forcerss=False):
         headers = {'User-Agent':      str(mylar.USER_AGENT)}
 
         try:
-            r = requests.get(url, params=payload, verify=verify, headers=headers)
+            r = requests.get(url, params=payload, verify=verify, headers=headers, timeout=(30, 90))
         except Exception as e:
             logger.warn('Error fetching RSS Feed Data from %s: %s' % (site, e))
             return False
@@ -1066,7 +1087,7 @@ def nzbdbsearch(seriesname, issue, comicid=None, nzbprov=None, searchYear=None, 
             else:
                 chkthealt = seriesname_alt.split('##')
                 if chkthealt == 0:
-                    AS_Alternate = AlternateSearch
+                    AS_Alternate = seriesname_alt
                 for calt in chkthealt:
                     AS_Alternate = re.sub('##', '', calt)
                     AS_Alternate = '%' + AS_Alternate + "%"
@@ -1306,6 +1327,7 @@ def torsend2client(seriesname, issue, seriesyear, linkit, site, pubhash=None):
                 from requests.packages.urllib3.exceptions import InsecureRequestWarning
                 requests.packages.urllib3.disable_warnings()
                 try:
+                    import urllib3
                     from urllib3.exceptions import InsecureRequestWarning
                     urllib3.disable_warnings()
                 except ImportError:
@@ -1742,7 +1764,7 @@ def dcpp_parse_hub_message(message):
         # Convert timestamp to proper date format
         try:
             msg_date = datetime.fromtimestamp(timestamp).strftime('%a, %d %b %Y %H:%M:%S GMT')
-        except:
+        except Exception:
             msg_date = datetime.now().strftime('%a, %d %b %Y %H:%M:%S GMT')
 
         # Check if message contains comic file extensions

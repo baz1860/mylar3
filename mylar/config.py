@@ -18,6 +18,7 @@ from collections import OrderedDict
 from operator import itemgetter
 
 import os
+import sys
 import errno
 import glob
 import json
@@ -39,12 +40,13 @@ _CONFIG_DEFINITIONS = OrderedDict({
     'CACHE_DIR': (str, 'General', None),
     'DYNAMIC_UPDATE': (int, 'General', 0),
     'REFRESH_CACHE': (int, 'General', 7),
+    'REFRESH_CACHE_ENDED': (int, 'General', 60),   # days between refreshes of series that have ended (0: same as REFRESH_CACHE)
     'ANNUALS_ON': (bool, 'General', False),
     'SYNO_FIX': (bool, 'General', False),
     'LAUNCH_BROWSER' : (bool, 'General', False),
     'WANTED_TAB_OFF': (bool, 'General', False),
     'ENABLE_RSS': (bool, 'General', False),
-    'SEARCH_DELAY' : (int, 'General', 1),
+    'SEARCH_DELAY' : (int, 'General', 30),   # seconds between queries to the same provider (minutes before config v20)
     'GRABBAG_DIR': (str, 'General', None),
     'HIGHCOUNT': (int, 'General', 0),
     'MAINTAINSERIESFOLDER': (bool, 'General', False),
@@ -101,6 +103,7 @@ _CONFIG_DEFINITIONS = OrderedDict({
     'CLEANUP_STRAYS': (bool, 'General', False),
     'SECURE_DIR': (str, 'General', None),
     'ENCRYPT_PASSWORDS': (bool, 'General', False),
+    'DB_WAL_MODE': (bool, 'General', True),
     'BACKUP_ON_START': (bool, 'General', False),
     'BACKUP_LOCATION': (str, 'General', None),
     'BACKUP_RETENTION': (int, 'General', 4),
@@ -145,6 +148,7 @@ _CONFIG_DEFINITIONS = OrderedDict({
     'HTTPS_FORCE_ON' : (bool, 'Interface', False),
     'AUTHENTICATION' : (int, 'Interface', 0),
     'LOGIN_TIMEOUT': (int, 'Interface', 43800),
+    'CSRF_PROTECTION': (bool, 'Interface', True),
     'ALPHAINDEX': (bool, 'Interface', True),
     'CHERRYPY_LOGGING': (bool, 'Interface', False),
     'INSTANCE_NAME': (str, 'Interface', None),
@@ -153,6 +157,7 @@ _CONFIG_DEFINITIONS = OrderedDict({
     'API_KEY' : (str, 'API', None),
 
     'CVAPI_RATE' : (int, 'CV', 2),
+    'CV_CACHE_TTL' : (int, 'CV', 10),  # minutes to reuse identical ComicVine responses (0 = off)
     'COMICVINE_API': (str, 'CV', None),
     'COMICVINE_URL': (str, 'CV', 'https://comicvine.gamespot.com/api/'),
     'IGNORED_PUBLISHERS' : (str, 'CV', ""),
@@ -283,6 +288,7 @@ _CONFIG_DEFINITIONS = OrderedDict({
     'SAB_PASSWORD': (str, 'SABnzbd', None),
     'SAB_APIKEY': (str, 'SABnzbd', None),
     'SAB_CATEGORY': (str, 'SABnzbd', None),
+    'SAB_VERIFY': (bool, 'SABnzbd', False),  # verify SABnzbd's https certificate (off by default for self-signed certs)
     'SAB_PRIORITY': (str, 'SABnzbd', "Default"),
     'SAB_TO_MYLAR': (bool, 'SABnzbd', False),
     'SAB_DIRECTORY': (str, 'SABnzbd', None),
@@ -346,6 +352,8 @@ _CONFIG_DEFINITIONS = OrderedDict({
     'CT_CBZ_OVERWRITE': (bool, 'Metatagging', False),
     'UNRAR_CMD': (str, 'Metatagging', None),
     'CT_NOTES_FORMAT': (str, 'Metatagging', 'Issue ID'),
+    'CT_TAG_SOURCE': (str, 'Metatagging', 'local'),
+    'RETAG_ON_REFRESH': (bool, 'Metatagging', True),   # re-tag library files from mylar.db when a refresh changes their issue data
     'CT_SETTINGSPATH': (str, 'Metatagging', None),
     'CMTAG_VOLUME': (bool, 'Metatagging', True),
     'CMTAG_START_YEAR_AS_VOLUME': (bool, 'Metatagging', True),
@@ -367,6 +375,8 @@ _CONFIG_DEFINITIONS = OrderedDict({
     'EXTERNAL_USERNAME': (str, 'DDL', None),
     'EXTERNAL_APIKEY': (str, 'DDL', None),
     'PACK_PRIORITY': (bool, 'DDL', False),
+    'DDL_ALLOW_PACKS': (bool, 'DDL', True),  # grab GetComics packs at all (a series whose Allow Packs is unticked never does)
+    'DDL_PACK_MB_PER_WANTED': (int, 'DDL', 1000),  # skip a GetComics pack bigger than this many MB per issue it would fill; 0 turns it off
     'DDL_QUERY_DELAY': (int, 'DDL', 15),
     'DDL_LOCATION': (str, 'DDL', None),
     'DDL_AUTORESUME': (bool, 'DDL', True),
@@ -377,9 +387,16 @@ _CONFIG_DEFINITIONS = OrderedDict({
     'ENABLE_PROXY': (bool, 'DDL', False),
     'HTTP_PROXY': (str, 'DDL', None),
     'HTTPS_PROXY': (str, 'DDL', None),
+    'DDL_CONCURRENCY': (int, 'DDL', 2),  # built-in downloader: downloads at once (never more than one per host), 1-5
     'JD2_ENABLE': (bool, 'DDL', False),
     'JD2_DEST_DIR': (str, 'DDL', None),
+    'JD2_LOCAL_DIR': (str, 'DDL', None),  # JD2_DEST_DIR as seen by Mylar (when JD2 runs in another container/host)
     'JD2_URL': (str, 'DDL', None),
+    'JD2_STALL_MINUTES': (int, 'DDL', 30),  # fail a JD2 download (and try the next host) after this long without progress
+    'PIXELDRAIN_API_KEY': (str, 'DDL', None),
+    'PIXELDRAIN_COOLDOWN': (int, 'DDL', 60),  # minutes to prefer other hosts after pixeldrain rate-limits
+    'DDL_MISS_CACHE_DAYS': (int, 'DDL', 7),  # longest a GetComics 'not found' result skips repeat live searches for that issue; 0 turns it off
+    'DDL_MAIN_COOLDOWN': (int, 'DDL', 30),  # minutes to prefer other hosts after the GetComics main/mirror servers rate-limit (HTTP 429)
 
     'ENABLE_AIRDCPP': (bool, 'DCPP', False),
     'AIRDCPP_HOST': (str, 'DCPP', ""),
@@ -515,7 +532,7 @@ class Config(object):
                 count = 0
 
             #this is the current version at this particular point in time.
-            self.newconfig = 19
+            self.newconfig = 20
 
             OLDCONFIG_VERSION = 0
             if count == 0:
@@ -526,12 +543,12 @@ class Config(object):
                 try:
                     CONFIG_VERSION = config.getint('General', 'config_version')
                     OLDCONFIG_VERSION = CONFIG_VERSION
-                except:
+                except Exception:
                     CONFIG_VERSION = 0
                     OLDCONFIG_VERSION = 0
                 try:
                     MINIMALINI = config.getboolean('General', 'minimal_ini')
-                except:
+                except Exception:
                     MINIMALINI = False
 
         setattr(self, 'CONFIG_VERSION', CONFIG_VERSION)
@@ -584,26 +601,26 @@ class Config(object):
                                 config.remove_option(bv[0], bv[1].lower())
                             self.WRITE_THE_CONFIG = True
                         break
-                except:
+                except Exception:
                     pass
 
             if all([k != 'CONFIG_VERSION', k != 'MINIMAL_INI']):
                 try:
                     if v[0] == str and any([value == "", value is None, len(value) == 0, value == 'None']):
                         value = v[2]
-                except:
+                except Exception:
                     value = v[2]
 
                 try:
                     if v[0] == bool:
                         value = self.argToBool(value)
-                except:
+                except Exception:
                     value = self.argToBool(v[2])
                 try:
 
                     if all([v[0] == int, str(value).isdigit()]):
                         value = int(value)
-                except:
+                except Exception:
                     value = v[2]
 
                 setattr(self, k, value)
@@ -740,7 +757,7 @@ class Config(object):
                 if all([self.RTORRENT_SSL is True, not self.RTORRENT_HOST.startswith('http')]):
                     self.RTORRENT_HOST = 'https://' + self.RTORRENT_HOST
                     config.set('Rtorrent', 'rtorrent_host', self.RTORRENT_HOST)
-            except:
+            except Exception:
                 pass
             config.remove_option('Rtorrent', 'rtorrent_ssl')
             logger.info('Successfully removed oudated config entries.')
@@ -938,6 +955,17 @@ class Config(object):
             self.RELEASE_PROVIDER_URL = 'https://talkhard.notaninja.party'
             config.set('Release Provider', 'release_provider_url', self.RELEASE_PROVIDER_URL)
 
+        if self.CONFIG_VERSION < 20:
+            # search_delay used to be in minutes; it's now in seconds.
+            if config.has_option('General', 'search_delay'):
+                try:
+                    old_delay = int(self.SEARCH_DELAY)
+                except (TypeError, ValueError):
+                    old_delay = 1
+                self.SEARCH_DELAY = max(old_delay, 1) * 60
+                logger.info('Converting search delay from %s minute(s) to %s seconds' % (old_delay, self.SEARCH_DELAY))
+                config.set('General', 'search_delay', str(self.SEARCH_DELAY))
+
              
         logger.info('Configuration upgraded to version %s' % self.newconfig)
 
@@ -1035,17 +1063,17 @@ class Config(object):
                             value = default
                         else:
                             value = str(value)
-                    except:
+                    except Exception:
                         value = default
                 try:
                     if definition_type == bool:
                         value = self.argToBool(value)
-                except:
+                except Exception:
                     value = self.argToBool(default)
                 try:
                     if all([definition_type == int, str(value).isdigit()]):
                         value = int(value)
-                except:
+                except Exception:
                     value = default
 
                 #just to ensure defaults are properly set...
@@ -1159,6 +1187,7 @@ class Config(object):
                             'OPDS_PASSWORD':         ('OPDS', 'opds_password', self.OPDS_PASSWORD),
                             'PP_SSHPASSWD':          ('AutoSnatch', 'pp_sshpasswd', self.PP_SSHPASSWD),
                             'EMAIL_PASSWORD':        ('Email','email_password', self.EMAIL_PASSWORD),
+                            'PIXELDRAIN_API_KEY':    ('DDL', 'pixeldrain_api_key', self.PIXELDRAIN_API_KEY),
                             })
 
         new_encrypted = 0
@@ -1225,7 +1254,7 @@ class Config(object):
             if self.SAB_HOST.endswith('/'):
                 logger.fdebug("Auto-correcting trailing slash in SABnzbd url (not required)")
                 self.SAB_HOST = self.SAB_HOST[:-1]
-        except:
+        except Exception:
             pass
 
         if any([self.HTTP_ROOT is None, self.HTTP_ROOT == '/']):
@@ -1304,7 +1333,10 @@ class Config(object):
                  logger.error('SECURE-DIR-MOVE] Unable to move cookies file into secure location. This is a fatal error.')
                  sys.exit()
 
-        if self.CLEANUP_CACHE:
+        # Only at startup: configure() also runs when the settings page is saved, an import is set up or
+        # a manual post-process names a new folder, and the cache folder doubles as the default DDL
+        # location - cleaning then would delete downloads that are still waiting to be processed.
+        if self.CLEANUP_CACHE and startup:
             logger.fdebug('[Cache Cleanup] Cache Cleanup initiated. Will delete items from cache that are no longer needed.')
             cache_types = ['*.nzb', '*.torrent', '*.html', 'mylar_*', 'html_cache']
             dir_locations = []
@@ -1390,9 +1422,9 @@ class Config(object):
             logger.fdebug('Search interval too low. Resetting to 6 hour minimum')
             self.SEARCH_INTERVAL = 360
 
-        if self.SEARCH_DELAY < 1:
-            logger.fdebug("Minimum search delay set for 1 minute to avoid hammering.")
-            self.SEARCH_DELAY = 1
+        if self.SEARCH_DELAY < 30:
+            logger.fdebug("Minimum search delay set to 30 seconds to avoid hammering.")
+            self.SEARCH_DELAY = 30
 
         if self.RSS_CHECKINTERVAL < 20:
             logger.fdebug("Minimum RSS Interval Check delay set for 20 minutes to avoid hammering.")
@@ -1521,11 +1553,19 @@ class Config(object):
                 self.OPDS_ENDPOINT = self.OPDS_ENDPOINT[:-1]
             config.set('OPDS', 'opds_endpoint', self.OPDS_ENDPOINT.strip())
 
-        #comictagger - force to use included version if option is enabled.
-        import comictaggerlib.ctversion as ctversion
-        logger.info('[COMICTAGGER] Version detected: %s' % ctversion.version)
-        #if any([self.ENABLE_META, self.CBR2CBZ_ONLY]):
+        # comictagger is an installed dependency (requirements.txt); Mylar runs it through
+        # the comictagger.py launcher in PROG_DIR. A missing install only disables tagging.
+        try:
+            import comictaggerlib.ctversion as ctversion
+            logger.info('[COMICTAGGER] Version detected: %s' % ctversion.version)
+        except ImportError:
+            if any([self.ENABLE_META, self.CBR2CBZ_ONLY]):
+                logger.warn('[COMICTAGGER] ComicTagger is not installed - metatagging and cbr-to-cbz conversion will fail. Run: pip install -r requirements.txt')
         mylar.CMTAGGER_PATH = mylar.PROG_DIR
+
+        if self.CT_TAG_SOURCE not in ('local', 'comicvine'):
+            setattr(self, 'CT_TAG_SOURCE', 'local')
+            config.set('Metatagging', 'ct_tag_source', self.CT_TAG_SOURCE)
 
         if not ([self.CT_NOTES_FORMAT == 'CVDB', self.CT_NOTES_FORMAT == 'Issue ID']):
             setattr(self, 'CT_NOTES_FORMAT', 'Issue ID')
@@ -1551,7 +1591,7 @@ class Config(object):
                         chkpass = True
                     elif e.errno == 17: #file_already_exists
                         chkpass = True
-                except exception as e:
+                except Exception as e:
                     logger.error('Unable to create setting directory for ComicTagger. This WILL cause problems when tagging.')
                     ct_path = mylar.DATA_DIR
                     chkpass = True
@@ -1949,7 +1989,7 @@ class Config(object):
         if self.PROVIDER_ORDER is not None:
             try:
                 PRO_ORDER = list(zip(*[iter(self.PROVIDER_ORDER.split(', '))]*2))
-            except:
+            except Exception:
                 PO = []
                 for k, v in self.PROVIDER_ORDER.items():
                     PO.append(k)
@@ -2059,7 +2099,7 @@ class Config(object):
                         ib = str(i).replace("\"", "").strip()
                     else:
                         ib = i
-                except:
+                except Exception:
                     ib = i
                 flattened.append(str(ib))
         return flattened

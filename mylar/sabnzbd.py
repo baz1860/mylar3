@@ -26,6 +26,18 @@ from packaging.version import parse as parse_version
 import mylar
 from mylar import logger, cdh_mapping
 
+# (connect, read) seconds - SABnzbd is contacted while a search holds the search lock
+SAB_TIMEOUT = (15, 60)
+
+
+def stage_actions_text(stage):
+    """Lower-cased text of one stage_log entry's actions (a list of messages, or a single string)."""
+    actions = stage.get('actions') or []
+    if isinstance(actions, str):
+        actions = [actions]
+    return ' '.join(str(a) for a in actions).lower()
+
+
 class SABnzbd(object):
     def __init__(self, params, files=None):
         self.sab_url = mylar.CONFIG.SAB_HOST + '/api'
@@ -36,21 +48,21 @@ class SABnzbd(object):
         try:
             from requests.packages.urllib3 import disable_warnings
             disable_warnings()
-        except:
+        except Exception:
             logger.warn('Unable to disable https warnings. Expect some spam if using https nzb providers.')
 
         try:
             if chkstatus is True:
-                sendit = requests.get(self.sab_url, params=self.params, verify=False)
+                sendit = requests.get(self.sab_url, params=self.params, verify=mylar.CONFIG.SAB_VERIFY, timeout=SAB_TIMEOUT)
             else:
                 tmp_apikey = self.params.pop('apikey')
                 logger.fdebug('parameters set to %s' % self.params)
                 self.params['apikey'] = tmp_apikey
                 logger.fdebug('sending now to %s' % self.sab_url)
                 if self.files is None:
-                    sendit = requests.post(self.sab_url, data=self.params, verify=False)
+                    sendit = requests.post(self.sab_url, data=self.params, verify=mylar.CONFIG.SAB_VERIFY, timeout=SAB_TIMEOUT)
                 else:
-                    sendit = requests.post(self.sab_url, data=self.params, files=self.files, verify=False)
+                    sendit = requests.post(self.sab_url, data=self.params, files=self.files, verify=mylar.CONFIG.SAB_VERIFY, timeout=SAB_TIMEOUT)
         except Exception as e:
             logger.warn('Failed to send to client. Error returned: %s' % e)
             return {'status': False}
@@ -91,7 +103,7 @@ class SABnzbd(object):
             logger.fdebug('[SAB-QUEUE] parameters set to %s' % self.params)
             self.params['queue']['apikey'] = tmp_apikey
             time.sleep(5)   #pause 5 seconds before monitoring just so it hits the queue
-            h = requests.get(self.sab_url, params=self.params['queue'], verify=False)
+            h = requests.get(self.sab_url, params=self.params['queue'], verify=mylar.CONFIG.SAB_VERIFY, timeout=SAB_TIMEOUT)
         except Exception as e:
             logger.fdebug('uh-oh: %s' % e)
             return self.historycheck(self.params)
@@ -125,7 +137,7 @@ class SABnzbd(object):
                         logger.fdebug('unable to pop nzo_id - possibly already done/finished/does not exist')
                         no_findie = True
                     tmp_queue['nzo_ids'] = self.params['nzo_id'] # if it pops, still there - make sure we put it back
-                    queue_resp = requests.get(self.sab_url, params=tmp_queue, verify=False)
+                    queue_resp = requests.get(self.sab_url, params=tmp_queue, verify=mylar.CONFIG.SAB_VERIFY, timeout=SAB_TIMEOUT)
                     queueresponse = queue_resp.json()
                     try:
                         queueinfo = queueresponse['queue']['slots'][0]
@@ -180,7 +192,7 @@ class SABnzbd(object):
                 logger.warn('[SABNZBD-VERSION-CHECK] Exception encountered trying to compare installed version [%s] to [%s]. Setting history length to last 200 items. (error: %s)' % (mylar.CONFIG.SAB_VERSION, min_sab ,e))
                 hist_params['limit'] = 200
 
-        hist = requests.get(self.sab_url, params=hist_params, verify=False)
+        hist = requests.get(self.sab_url, params=hist_params, verify=mylar.CONFIG.SAB_VERIFY, timeout=SAB_TIMEOUT)
         historyresponse = hist.json()
         #logger.info(historyresponse)
         histqueue = historyresponse['history']
@@ -263,12 +275,15 @@ class SABnzbd(object):
                     stage = hq['stage_log']
                     logger.fdebug('stage: %s' % (stage,))
                     for x in stage:
-                        if 'Failed' in x['actions'] and any([x['name'] == 'Unpack', x['name'] == 'Repair']):
-                            if 'moving' in x['actions']:
+                        # SABnzbd gives each stage's actions as a list of messages, e.g.
+                        # ["Repair failed, not enough repair blocks (5 short)"], so look inside them.
+                        actions = stage_actions_text(x)
+                        if 'failed' in actions and x.get('name') in ('Unpack', 'Repair'):
+                            if 'moving' in actions:
                                 logger.warn('There was a failure in SABnzbd during the unpack/repair phase that caused a failure: %s' % x['actions'])
                             else:
                                 logger.warn('Failure occured during the Unpack/Repair phase of SABnzbd. This is probably a bad file: %s' % x['actions'])
-                                if mylar.FAILED_DOWNLOAD_HANDLING is True:
+                                if mylar.CONFIG.FAILED_DOWNLOAD_HANDLING is True:
                                     found = {'status':   True,
                                              'name':     re.sub('.nzb', '', hq['nzb_name']).strip(),
                                              'location': os.path.abspath(os.path.join(hq['storage'], os.pardir)),
@@ -334,7 +349,7 @@ class SABnzbd(object):
                 hist_params['del_files'] = 1
 
             try:
-                rh = requests.get(self.sab_url, params=hist_params, verify=False)
+                rh = requests.get(self.sab_url, params=hist_params, verify=mylar.CONFIG.SAB_VERIFY, timeout=SAB_TIMEOUT)
                 rhistory = rh.json()
             except Exception as e:
                 logger.warn('[Sabnzbd Completed History Removal] Unable to remove item - error returned: %s' % e)

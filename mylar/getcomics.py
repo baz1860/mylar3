@@ -27,11 +27,183 @@ import datetime
 from bs4 import BeautifulSoup
 import requests
 import zipfile
+import shutil
 import json
+import threading
 import mylar
 from operator import itemgetter
 from mylar import db, logger, helpers, search_filer
 from mylar.downloaders.jdownloader2 import JDownloader2
+from mylar.downloaders import pixeldrain
+
+
+MAIN_LINK_TYPES = ('GC-Main', 'GC-Mirror', 'GC_Mirror')
+_MAIN_SITES = ('download now', 'mirror download', 'main server')
+
+_main_cooldown_lock = threading.Lock()
+_main_cooldown_until = 0
+
+
+def is_main_site(site):
+    """site is a tmp_sites entry such as 'HD-Digital:download now' or a bare link title."""
+    return site.split(':', 1)[-1].lower() in _MAIN_SITES
+
+
+def main_in_cooldown():
+    """True while the GetComics main/mirror servers (fsN.comicfiles.ru) recently rate-limited us."""
+    with _main_cooldown_lock:
+        return time.time() < _main_cooldown_until
+
+
+def start_main_cooldown(reason):
+    global _main_cooldown_until
+    minutes = mylar.CONFIG.DDL_MAIN_COOLDOWN or 0
+    if minutes <= 0:
+        return
+    with _main_cooldown_lock:
+        already = time.time() < _main_cooldown_until
+        _main_cooldown_until = time.time() + minutes * 60
+    if not already:
+        logger.warn('[MAIN-SERVER] %s - preferring other hosts for the next %s minutes.' % (reason, minutes))
+
+
+def drop_sites_if_alternatives(tmp_links, tmp_sites, site_position, is_site, label):
+    """Remove links for a rate-limited host so another host is chosen - but only when another
+    host exists (otherwise the rate-limited host is still worth a try)."""
+    if not any(is_site(s) for s in tmp_sites) or all(is_site(s) for s in tmp_sites):
+        return tmp_links, tmp_sites, site_position
+    logger.info('[%s] Recently rate-limited - using another host for this download.' % label)
+    keep = [n for n, s in enumerate(tmp_sites) if not is_site(s)]
+    tmp_links = [tmp_links[n] for n in keep]
+    tmp_sites = [tmp_sites[n] for n in keep]
+    return tmp_links, tmp_sites, {s: n for n, s in enumerate(tmp_sites)}
+
+
+def drop_pixeldrain_if_alternatives(tmp_links, tmp_sites, site_position):
+    return drop_sites_if_alternatives(tmp_links, tmp_sites, site_position, lambda s: 'pixeldrain' in s, 'PixelDrain')
+
+
+def drop_main_if_alternatives(tmp_links, tmp_sites, site_position):
+    return drop_sites_if_alternatives(tmp_links, tmp_sites, site_position, is_main_site, 'MAIN-SERVER')
+
+
+# fallback link choice per DDL_PRIORITY_ORDER entry, best first
+FALLBACK_SITES = {
+    'mega': ('SD-Digital:mega', 'normal:mega', 'normal:mega link'),
+    'pixeldrain': ('SD-Digital:pixeldrain', 'normal:pixeldrain'),
+    'mediafire': ('SD-Digital:mediafire', 'normal:mediafire'),
+    'main': ('SD-Digital:download now', 'SD-Digital:mirror download', 'normal:download now', 'normal:mirror download'),
+}
+HOST_MATCH = {
+    'mega': lambda s: 'mega' in s,
+    'pixeldrain': lambda s: 'pixel' in s,
+    'mediafire': lambda s: 'mediafire' in s,
+    'main': is_main_site,
+}
+
+
+def first_site(site_position, keys, host_match):
+    """First of keys present on the page, else any site of that host, else None."""
+    for key in keys:
+        if key in site_position:
+            return key
+    return next((s for s in site_position if host_match(s)), None)
+
+
+def is_gc_url(url):
+    """True for links on the GetComics site itself (which sits behind Cloudflare)."""
+    host = (urllib.parse.urlsplit(url or '').hostname or '').lower()
+    gc_host = (urllib.parse.urlsplit(mylar.GC_URL).hostname or '').lower()
+    return bool(host) and any(host == h or host.endswith('.' + h) for h in (gc_host, 'getcomics.org', 'getcomics.info'))
+
+
+def flaresolverr_endpoint(url=None):
+    """FlareSolverr's API address. Its API lives at /v1 - a bare http://host:port (as people often
+    enter it) only answers 405, so add /v1 when no path was given."""
+    url = (url if url is not None else mylar.CONFIG.FLARESOLVERR_URL or '').strip()
+    if url and urllib.parse.urlsplit(url).path in ('', '/'):
+        url = url.rstrip('/') + '/v1'
+    return url
+
+
+def is_gc_file_host(url):
+    """True for the GetComics download servers (fsN.comicfiles.ru), which also sit behind Cloudflare."""
+    host = (urllib.parse.urlsplit(url or '').hostname or '').lower()
+    return host == 'comicfiles.ru' or host.endswith('.comicfiles.ru')
+
+
+# -- download robustness ------------------------------------------------------------------------
+# A download is retried on the same host (resuming from what's already on disk) after a dropped
+# connection, a read timeout or a 5xx answer. It only gives up - and moves on to the next host -
+# after DOWNLOAD_ATTEMPTS tries in a row that made no progress.
+DOWNLOAD_ATTEMPTS = 4
+RETRY_BACKOFF = (5, 15, 30, 60)
+# a 429 with a Retry-After up to this many seconds is waited out; anything longer moves to another host
+RATE_LIMIT_MAX_WAIT = 120
+RETRYABLE_STATUS = (500, 502, 503, 504, 520, 521, 522, 523, 524)
+_sleep = time.sleep
+
+# Cloudflare cookies FlareSolverr solved for hosts other than GetComics itself (eg. fs2.comicfiles.ru),
+# shared by every download: host -> list of cookie dicts. cf_clearance is tied to the user agent too,
+# which is the FlareSolverr one already applied from the GetComics cookies.
+_host_cookie_lock = threading.Lock()
+_host_cookies = {}
+
+
+def _backoff(attempt):
+    return RETRY_BACKOFF[min(attempt, len(RETRY_BACKOFF) - 1)]
+
+
+def _retry_after(response):
+    value = (response.headers.get('Retry-After') or '').strip()
+    return int(value) if value.isdigit() else None
+
+
+def cf_challenged(response):
+    """True when Cloudflare answered with a challenge page instead of the real response."""
+    if response.status_code not in (403, 429, 503):
+        return False
+    if (response.headers.get('cf-mitigated') or '').lower() == 'challenge':
+        return True
+    return 'cloudflare' in (response.headers.get('Server') or '').lower() and response.status_code != 429
+
+
+class DDLError(Exception):
+    def __init__(self, message, rate_limited=False, retryable=False, challenged=False, retry_after=None, url=None):
+        super().__init__(message)
+        self.url = url  # where it happened (after redirects)
+        self.rate_limited = rate_limited
+        self.retryable = retryable
+        self.challenged = challenged
+        self.retry_after = retry_after
+
+
+def download_filename(response, issueid):
+    """Name for a downloaded file: Content-Disposition when given, else the final URL - made safe
+    for the filesystem and tagged with the issueid for post-processing."""
+    name = None
+    disposition = response.headers.get('Content-Disposition') or ''
+    m = re.search(r"filename\*\s*=\s*[^']*'[^']*'([^;]+)", disposition, re.I)
+    if m:
+        name = urllib.parse.unquote(m.group(1).strip().strip('"'))
+    else:
+        m = re.search(r'filename\s*=\s*"?([^";]+)"?', disposition, re.I)
+        if m:
+            name = m.group(1).strip()
+            try:
+                # requests decodes headers as latin-1; servers usually send utf-8
+                name = name.encode('latin-1').decode('utf-8')
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                pass
+    if not name:
+        name = urllib.parse.unquote(urllib.parse.urlsplit(response.url).path)
+    name = os.path.basename(name.replace('\\', '/')).strip()
+    name = re.sub('GetComics.INFO', '', name, flags=re.I).strip()
+    name = re.sub(r'[\x00-\x1f<>:"|?*]', '', name)
+    file, ext = os.path.splitext(name)
+    if not file:
+        file = 'download'
+    return '%s[__%s__]%s' % (file.strip(), issueid, ext)
 
 class GC(object):
 
@@ -43,11 +215,12 @@ class GC(object):
         if main_url is None:
             if mylar.CONFIG.ENABLE_FLARESOLVERR:
                 # (ie. http://192.168.2.2:8191/v1 )
-                main_url = mylar.CONFIG.FLARESOLVERR_URL
+                main_url = flaresolverr_endpoint()
             else:
                 main_url = mylar.GC_URL
         else:
             flare_test = True
+            main_url = flaresolverr_endpoint(main_url)
 
         test_success = False
         if not os.path.exists(self.session_path):
@@ -66,14 +239,14 @@ class GC(object):
                     try:
                         gc_json = get_cookies.json()
                         gc_cookie = gc_json['solution']['cookies']
+                        user_agent = gc_json['solution'].get('userAgent')
                         with open(self.session_path, 'w') as f:
-                            json.dump(gc_cookie, f)
+                            json.dump({'cookies': gc_cookie, 'userAgent': user_agent}, f)
                     except Exception as e:
                         logger.warn('[GC_Cookie_Saver] Unable to save cookie to file - will try to recreate later.')
                     else:
                         logger.fdebug('[GC_Cookie_Saver] Successfully saved cookie to file.')
-                        for c in gc_cookie:
-                           self.session.cookies.set(name=c['name'], value=c['value'])
+                        self._apply_cookies(gc_cookie, user_agent)
                         test_success = True
             else:
                 # if flaresolverr isn't used and the cookies file doesn't already exist
@@ -107,8 +280,11 @@ class GC(object):
             try:
                 with open(self.session_path, 'r') as f:
                     gc_load = json.load(f)
-                    for c in gc_load:
-                       self.session.cookies.set(name=c['name'], value=c['value'])
+                # older builds saved only the cookie list
+                if isinstance(gc_load, dict):
+                    self._apply_cookies(gc_load.get('cookies') or [], gc_load.get('userAgent'))
+                else:
+                    self._apply_cookies(gc_load, None)
             except Exception as e:
                 #logger.warn('[GC_Cookie_Loader] Unable to load cookie from file - will recreate. Error: %s' % e)
                 if os.path.isfile(self.session_path):
@@ -120,6 +296,120 @@ class GC(object):
         if flare_test is True:
             return test_success
 
+
+    def _apply_cookies(self, cookies, user_agent):
+        for c in cookies:
+            # keep each cookie on its own site - GetComics and its download servers both use a cf_clearance
+            if c.get('domain'):
+                self.session.cookies.set(name=c['name'], value=c['value'], domain=c['domain'], path=c.get('path') or '/')
+            else:
+                self.session.cookies.set(name=c['name'], value=c['value'])
+        if user_agent:
+            # Cloudflare only honours cf_clearance alongside the user agent that solved the challenge
+            self.headers['User-Agent'] = user_agent
+
+    def refresh_cookies(self):
+        """Throw away the saved (probably expired) Cloudflare cookies and ask FlareSolverr again."""
+        if os.path.isfile(self.session_path):
+            os.remove(self.session_path)
+        self.session.cookies.clear()
+        self.cookie_receipt()
+        self._apply_host_cookies()
+
+    def _apply_host_cookies(self):
+        with _host_cookie_lock:
+            cookies = [c for host_cookies in _host_cookies.values() for c in host_cookies]
+        if cookies:
+            self._apply_cookies(cookies, None)
+
+    def solve_host(self, url):
+        """Have FlareSolverr pass the Cloudflare challenge for url's host and keep the cookies for
+        every later download from that host. Returns True when cookies were obtained."""
+        if not (mylar.CONFIG.ENABLE_FLARESOLVERR and mylar.CONFIG.FLARESOLVERR_URL):
+            return False
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or '').lower()
+        if not host:
+            return False
+        # ask for the host's front page - pointing the browser at the file itself would download it
+        root = '%s://%s/' % (parts.scheme or 'https', parts.netloc)
+        logger.fdebug('[DDL] Cloudflare challenge from %s - asking FlareSolverr for cookies.' % host)
+        try:
+            resp = self.session.post(flaresolverr_endpoint(), headers=self.flare_headers, timeout=90,
+                                     json={'url': root, 'cmd': 'request.get', 'maxTimeout': 60000})
+            solution = resp.json().get('solution') or {}
+        except Exception as e:
+            logger.warn('[DDL] FlareSolverr could not solve the challenge for %s: %s' % (host, e))
+            return False
+        cookies = [c for c in solution.get('cookies') or [] if c.get('name')]
+        if resp.status_code != 200 or not cookies:
+            logger.warn('[DDL] FlareSolverr returned no cookies for %s (HTTP %s).' % (host, resp.status_code))
+            return False
+        for c in cookies:
+            c.setdefault('domain', host)
+        with _host_cookie_lock:
+            _host_cookies[host] = cookies
+        self._apply_cookies(cookies, solution.get('userAgent'))
+        return True
+
+    def _solve_challenge(self, link):
+        if is_gc_url(link):
+            if not (mylar.CONFIG.ENABLE_FLARESOLVERR and mylar.CONFIG.FLARESOLVERR_URL):
+                return False
+            self.refresh_cookies()
+            return True
+        return self.solve_host(link)
+
+    def _flaresolverr_resolve(self, link):
+        """Let FlareSolverr's browser follow the link and report where it ended up."""
+        resp = self.session.post(
+            flaresolverr_endpoint(),
+            json={'url': link, 'cmd': 'request.get', 'maxTimeout': 60000},
+            headers=self.flare_headers,
+            timeout=90,
+        )
+        try:
+            solution = resp.json().get('solution') or {}
+        except ValueError:
+            solution = {}
+        final = solution.get('url')
+        if resp.status_code != 200 or not final:
+            raise DDLError('FlareSolverr could not resolve %s (HTTP %s)' % (link, resp.status_code))
+        return final
+
+    def resolve_link(self, link, max_hops=6):
+        """Follow a GetComics (/dls/ etc.) redirect link with Mylar's Cloudflare cookies and return the
+        first URL off the GetComics site - so an external downloader such as JD2, which doesn't have
+        those cookies, is never sent to a Cloudflare protected page. If the file is served from
+        GetComics itself, that URL is returned (is_gc_url() is then still True)."""
+        self.cookie_receipt()
+        refreshed = False
+        url = link
+        hops = 0
+        while hops < max_hops:
+            r = self.session.get(url, headers=self.headers, allow_redirects=False, stream=True, timeout=(30, 30))
+            r.close()
+            if cf_challenged(r):
+                if mylar.CONFIG.ENABLE_FLARESOLVERR and mylar.CONFIG.FLARESOLVERR_URL:
+                    if not refreshed:
+                        logger.fdebug('[GC-RESOLVE] Cloudflare challenge on %s - refreshing FlareSolverr cookies.' % url)
+                        refreshed = True
+                        self.refresh_cookies()
+                        continue
+                    logger.fdebug('[GC-RESOLVE] Still challenged with fresh cookies - letting FlareSolverr follow %s' % url)
+                    return self._flaresolverr_resolve(url)
+                raise DDLError('Cloudflare challenge on %s (enable FlareSolverr in the DDL settings)' % url)
+            location = r.headers.get('Location')
+            if r.is_redirect and location:
+                url = urllib.parse.urljoin(url, location)
+                hops += 1
+                if not is_gc_url(url):
+                    return url
+                continue
+            if r.status_code in (200, 206):
+                return url
+            raise DDLError('HTTP %s returned for %s' % (r.status_code, url), rate_limited=r.status_code == 429)
+        raise DDLError('too many redirects resolving %s' % link)
 
     def __init__(self, query=None, issueid=None, comicid=None, oneoff=False, session_path=None, provider_stat=None):
 
@@ -160,6 +450,11 @@ class GC(object):
 
         self.provider_stat = provider_stat
 
+        # True only once search() has run every query to the end without an
+        # error or a refused page, i.e. an empty result really means "not there".
+        self.search_complete = False
+        self._search_blocked = False
+
         self.jd2 = None
         if mylar.CONFIG.JD2_ENABLE and mylar.CONFIG.JD2_URL:
             try:
@@ -171,6 +466,8 @@ class GC(object):
 
     def search(self,is_info=None):
 
+        self.search_complete = False
+        self._search_blocked = False
         self.cookie_receipt()
 
         try:
@@ -306,6 +603,7 @@ class GC(object):
 
             return 'no results'
         else:
+            self.search_complete = not self._search_blocked
             if mylar.CONFIG.PACK_PRIORITY is True:
                 #logger.fdebug('[PACK_PRIORITY:True] %s' % (sorted(verified_matches, key=itemgetter('pack'), reverse=True)))
                 return sorted(verified_matches, key=itemgetter('pack'), reverse=True)
@@ -357,6 +655,7 @@ class GC(object):
             # Either comms problems with the page, dead link, or a cloudflare issue
             if gc_page.status_code != 200:
                 logger.warn(f"Search request not returned by GetComics (Code:{gc_page.status_code}).  This may be a CloudFlare block.")
+                self._search_blocked = True
                 break
             
             page_html = gc_page.text
@@ -399,7 +698,7 @@ class GC(object):
             if current_page_span is not None:
                 page_no = current_page_span.text
 
-        logger.info(f'There are {len(articles)} results on page {page_no} (of {total_pages}) [Status Code: {status_code}]')
+        logger.fdebug(f'There are {len(articles)} results on page {page_no} (of {total_pages}) [Status Code: {status_code}]')
 
         for f in articles:
             id = f['id']
@@ -738,6 +1037,11 @@ class GC(object):
                        cntr +=1
 
 
+        if pixeldrain.in_cooldown():
+            tmp_links, tmp_sites, site_position = drop_pixeldrain_if_alternatives(tmp_links, tmp_sites, site_position)
+        if main_in_cooldown():
+            tmp_links, tmp_sites, site_position = drop_main_if_alternatives(tmp_links, tmp_sites, site_position)
+
         #logger.fdebug('tmp_links: %s' % (tmp_links))
         logger.fdebug('tmp_sites: %s' % (tmp_sites))
         logger.fdebug('site_position: %s' % (site_position))
@@ -804,61 +1108,14 @@ class GC(object):
                                 logger.info('[MAIN-SERVER] HD-Digital preference detected...attempting %s' % kk['series'])
                                 link_matched = True
 
-                    if not link_matched and site_lp == 'mega':
-                        sub_site_chk = [y for y in tmp_sites if 'mega' in y]
-                        if sub_site_chk:
-                            try:
-                               kk = tmp_links[site_position['SD-Digital:mega']]
-                               logger.info('[MEGA] SD-Digital preference detected...attempting %s' % kk['series'])
-                               link_matched = True
-                            except KeyError:
-                                kk = tmp_links[site_position['normal:mega']]
-                                logger.info('[MEGA] mega preference detected...attempting %s' % kk['series'])
-                                link_matched = True
-
-                    elif not link_matched and site_lp == 'pixeldrain':
-                        sub_site_chk = [y for y in tmp_sites if 'pixel' in y]
-                        if sub_site_chk:
-                            try:
-                                kk = tmp_links[site_position['SD-Digital:pixeldrain']]
-                                logger.info('[PixelDrain] SD-Digital preference detected...attempting %s' % kk['series'])
-                                link_matched = True
-                            except KeyError:
-                                kk = tmp_links[site_position['normal:pixeldrain']]
-                                logger.info('[PixelDrain] PixelDrain preference detected...attempting %s' % kk['series'])
-                                link_matched = True
-
-                    elif not link_matched and site_lp == 'mediafire':
-                        sub_site_chk = [y for y in tmp_sites if 'mediafire' in y]
-                        if sub_site_chk:
-                            try:
-                                kk = tmp_links[site_position['SD-Digital:mediafire']]
-                                logger.info('[mediafire] SD-Digital preference detected...attempting %s' % kk['series'])
-                                link_matched = True
-                            except KeyError:
-                                kk = tmp_links[site_position['normal:mediafire']]
-                                logger.info('[mediafire] mediafire preference detected...attempting %s' % kk['series'])
-                                link_matched = True
-
-                    elif not link_matched and site_lp == 'main':
-                        try:
-                            kk = tmp_links[site_position['SD-Digital:download now']]
-                            logger.info('[MAIN-SERVER] SD-Digital preference detected...attempting %s' % kk['series'])
+                    if not link_matched and site_lp in FALLBACK_SITES:
+                        # no HD preference matched - take the SD / plain link for this host, or any
+                        # link it has at all; skip the host when the page has none
+                        found = first_site(site_position, FALLBACK_SITES[site_lp], HOST_MATCH[site_lp])
+                        if found is not None:
+                            kk = tmp_links[site_position[found]]
+                            logger.info('[%s] %s preference detected...attempting %s' % (site_lp.upper(), found, kk['series']))
                             link_matched = True
-                        except Exception as e:
-                            try:
-                                kk = tmp_links[site_position['SD-Digital:mirror download']]
-                                logger.info('[MIRROR-SERVER] SD-Digital preference detected...attempting %s' % kk['series'])
-                                link_matched = True
-                            except KeyError:
-                                try:
-                                    kk = tmp_links[site_position['normal:download now']]
-                                    logger.info('[MAIN-SERVER] main preference detected...attempting %s' % kk['series'])
-                                    link_matched = True
-                                except KeyError:
-                                    kk = tmp_links[site_position['normal:mirror download']]
-                                    logger.info('[MIRROR-SERVER] main-mirror preference detected...attempting %s' % kk['series'])
-                                    link_matched = True
 
                     if link_matched:
                         link = kk
@@ -994,7 +1251,7 @@ class GC(object):
                 check_extras = soup.findAll("h3")
                 for sb in check_extras:
                     header = sb.findNext(text=True)
-                    if header == 'TPBs' and bookype == 'TPB':
+                    if header == 'TPBs' and booktype == 'TPB':
                         nxt = sb.next_sibling
                         if nxt.name == 'ul':
                             bb = nxt.findAll('li')
@@ -1129,263 +1386,249 @@ class GC(object):
             }
 
             if self.jd2 is not None:
-                
-                jd2_priority_links = {}
-                jd2_priority_list = ["HIGHEST", "HIGH", "DEFAULT", "LOWEST"]
-                jd2_priority_map = {}
-                
-                for i, site in enumerate(mylar.CONFIG.DDL_PRIORITY_ORDER):
-                    jd2_priority_map[site] = jd2_priority_list[i] if i < len(jd2_priority_list) else "LOWEST"
-                    
-                if isinstance(tmp_links, list):
-                    for entry in tmp_links:
-                        if isinstance(entry, dict):
-                            url = entry.get('links')
-                            jd2_lt_site = entry.get('site').lower()
-                            if any([jd2_lt_site == 'main server', jd2_lt_site == 'download now', jd2_lt_site == 'mirror download']):
-                                jd2_priority_links[url] = jd2_priority_map['main']
-                            else:
-                                jd2_priority_links[url] = jd2_priority_map[jd2_lt_site]
-            
+                # only the selected (highest priority) host is sent - if it fails, the JD2 monitor
+                # re-runs this selection with that host excluded and submits the next one.
                 jd2_queue_payload = dict(queue_payload)
-                jd2_queue_payload.update({
-                    'jd2_job_id': 0,
-                    'jd2_priority_links': jd2_priority_links,
-                })
+                jd2_queue_payload['jd2_job_id'] = 0
                 try:
                     mylar.JD2_QUEUE.put(jd2_queue_payload)
                     logger.info('[JD2] Enqueued %s for downloading.', tmp_filename)
                 except Exception as err:
                     logger.warn('[JD2] Unable to enqueue %s for downloading: %s', tmp_filename, err)
             else:
-                mylar.DDL_QUEUE.put(queue_payload)
+                from mylar.queues.ddl import queue_builtin
+                queue_builtin(queue_payload)
             cnt += 1
 
         return {'success': True, 'site': link_type}
+
+    def _ddl_failure(self, filename, link_type):
+        return {"success": False, "filename": filename, "path": None, "link_type": link_type, "link_type_failure": link_type}
+
+    def _open_download(self, link, resume):
+        headers = dict(self.headers)
+        if resume:
+            headers['Range'] = 'bytes=%d-' % resume
+        t = self.session.get(link, verify=True, headers=headers, stream=True, timeout=(30, 60))
+        if t.status_code not in (200, 206):
+            t.close()
+            if cf_challenged(t):
+                # the challenge may come from where a GetComics link redirected to (eg. fsN.comicfiles.ru)
+                where = t.url or link
+                raise DDLError('Cloudflare challenge on %s' % (urllib.parse.urlsplit(where).hostname or where), challenged=True, url=where)
+            raise DDLError('HTTP %s returned for %s' % (t.status_code, link), rate_limited=t.status_code == 429,
+                           retryable=t.status_code in RETRYABLE_STATUS, retry_after=_retry_after(t))
+        if 'text/html' in t.headers.get('Content-Type', '').lower():
+            # an ad / click-through / captcha page rather than the file itself
+            t.close()
+            raise DDLError('received a web page instead of a file from %s' % t.url)
+        return t
+
+    def _open_with_retries(self, link, resume):
+        """_open_download, riding out what JD2 would: a Cloudflare challenge (solved once through
+        FlareSolverr), a short Retry-After on a 429, and connection errors / 5xx answers (with back-off)."""
+        attempt = 0
+        solved = set()   # hosts already handed to FlareSolverr (a GetComics link can be challenged on two)
+        while True:
+            try:
+                return self._open_download(link, resume)
+            except DDLError as e:
+                if e.challenged:
+                    where = e.url or link
+                    host = (urllib.parse.urlsplit(where).hostname or '').lower()
+                    if host not in solved and self._solve_challenge(where):
+                        solved.add(host)
+                        continue
+                    if host in solved:
+                        raise DDLError('%s (still challenged after FlareSolverr)' % e)
+                    if mylar.CONFIG.ENABLE_FLARESOLVERR and mylar.CONFIG.FLARESOLVERR_URL:
+                        raise DDLError('%s (FlareSolverr could not solve it)' % e)
+                    raise DDLError('%s (enable FlareSolverr in the DDL settings)' % e)
+                last_try = attempt >= DOWNLOAD_ATTEMPTS - 1
+                if e.rate_limited and e.retry_after is not None and e.retry_after <= RATE_LIMIT_MAX_WAIT and not last_try:
+                    wait = e.retry_after
+                elif e.retryable and not last_try:
+                    wait = _backoff(attempt)
+                else:
+                    raise
+                reason = str(e)
+            except requests.exceptions.RequestException as e:
+                if attempt >= DOWNLOAD_ATTEMPTS - 1:
+                    raise DDLError('unable to connect to %s: %s' % (urllib.parse.urlsplit(link).hostname or link, e))
+                wait = _backoff(attempt)
+                reason = str(e)
+            attempt += 1
+            logger.info('[DDL] %s - retrying in %ss (attempt %s of %s).' % (reason, wait, attempt + 1, DOWNLOAD_ATTEMPTS))
+            _sleep(wait)
 
     def downloadit(self, id, link, mainlink, resume=None, issueid=None, remote_filesize=0, link_type=None):
         #logger.fdebug('[%s] %s -- mainlink: %s' % (id, link, mainlink))
         if 'sh.st' in link:
             logger.fdebug('[Paywall-link detected] This is not a valid link, this should be requeued to search to gather all available links')
-            return {
-               "success": False,
-               "link_type": link_type}
+            return self._ddl_failure(None, link_type)
+        return self._downloadit(id, link, resume, issueid, remote_filesize, link_type)
 
-        if mylar.DDL_LOCK is True:
-            logger.fdebug(
-                '[DDL] Another item is currently downloading via DDL. Only one item can'
-                ' be downloaded at a time using DDL. Patience.'
-            )
-            return
-        else:
-            mylar.DDL_LOCK = True
-
+    def _downloadit(self, id, link, resume, issueid, remote_filesize, link_type):
         myDB = db.DBConnection()
-        mylar.DDL_QUEUED.append(id)
         filename = None
+        dst_path = None
         self.cookie_receipt()
+        self._apply_host_cookies()
         try:
-            with requests.Session() as s:
-                if resume is not None:
-                    logger.info(
-                        '[DDL-RESUME] Attempting to resume from: %s bytes' % resume
-                    )
-                    self.headers['Range'] = 'bytes=%d-' % resume
+            remote_filesize = int(remote_filesize or 0)
+        except (TypeError, ValueError):
+            remote_filesize = 0
+        try:
+            t = None
+            # older GetComics links need the run.php-urls form to reach the file directly
+            alt_link = re.sub('go.php-url=', 'run.php-urls', re.sub('run.php-url=', 'run.php-urls', link))
+            for candidate in ([link, alt_link] if alt_link != link else [link]):
+                try:
+                    t = self._open_with_retries(candidate, resume)
+                except DDLError as e:
+                    if candidate == alt_link or alt_link == link:
+                        raise
+                    logger.fdebug('[DDL] %s - retrying via %s' % (e, alt_link))
+                    continue
+                length = t.headers.get('Content-Length')
+                if (length and length.isdigit()) or remote_filesize or candidate == alt_link or alt_link == link:
+                    break
+                logger.fdebug('[DDL] No file size returned - retrying via %s' % alt_link)
+                t.close()
 
-                t = self.session.get(
-                    link,
-                    verify=True,
-                    headers=self.headers,
-                    stream=True,
-                    timeout=(30,30)
-                )
+            filename = download_filename(t, issueid)
+            if resume and t.status_code == 206:
+                partial = os.path.join(mylar.CONFIG.DDL_LOCATION or '', filename)
+                if not os.path.isfile(partial) or os.path.getsize(partial) != resume:
+                    logger.info('[DDL-RESUME] Partial file %s is missing or a different size - restarting download.' % filename)
+                    t.close()
+                    resume = None
+                    t = self._open_with_retries(t.url, None)
 
-                filename = os.path.basename(
-                    urllib.parse.unquote(t.url)
-                )
-                if 'GetComics.INFO' in filename:
-                    filename = re.sub('GetComics.INFO', '', filename, re.I).strip()
-
-                if filename is not None:
-                    file, ext = os.path.splitext(filename)
-                    filename = '%s[__%s__]%s' % (file, issueid, ext)
-
+            # t stays open for _stream_to_file, which closes it - close it here on any way out before that
+            try:
                 logger.fdebug('filename: %s' % filename)
 
-                if remote_filesize == 0:
-                    try:
-                        remote_filesize = int(t.headers['Content-length'])
-                        logger.fdebug('remote filesize: %s' % remote_filesize)
-                    except Exception as e:
-                        if 'run.php-urls' not in link:
-                            link = re.sub('run.php-url=', 'run.php-urls', link)
-                            link = re.sub('go.php-url=', 'run.php-urls', link)
-                            t = self.session.get(
-                                link,
-                                verify=True,
-                                headers=self.headers,
-                                stream=True,
-                                timeout=(30,30)
-                            )
-                            filename = os.path.basename(
-                                urllib.parse.unquote(t.url)
-                            )
-                            if 'GetComics.INFO' in filename:
-                                filename = re.sub(
-                                    'GetComics.INFO', '', filename, re.I
-                                ).strip()
-                            try:
-                                remote_filesize = int(t.headers['Content-length'])
-                                logger.fdebug('remote filesize: %s' % remote_filesize)
-                            except Exception as e:
-                                logger.warn(
-                                    '[WARNING] Unable to retrieve remote file size - this'
-                                    ' is usually due to the page being behind a different'
-                                    ' click-bait/ad page. Error returned as : %s' % e
-                                )
-                                logger.warn(
-                                    '[WARNING] Considering this particular download as'
-                                    ' invalid and will ignore this result.'
-                                )
-                                remote_filesize = 0
-                                mylar.DDL_LOCK = False
-                                return {
-                                    "success": False,
-                                    "filename": filename,
-                                    "path": None,
-                                    "link_type": link_type,
-                                }
-
-                        else:
-                            logger.warn(
-                                '[WARNING] Unable to retrieve remote file size - this is'
-                                ' usually due to the page being behind a different'
-                                ' click-bait/ad page. Error returned as : %s' % e
-                            )
-                            logger.warn(
-                                '[WARNING] Considering this particular download as invalid'
-                                ' and will ignore this result.'
-                            )
-                            remote_filesize = 0
-                            mylar.DDL_LOCK = False
-                            return {
-                                "success": False,
-                                "filename": filename,
-                                "path": None,
-                                "link_type": link_type}
+                length = t.headers.get('Content-Length')
+                resuming = bool(resume) and t.status_code == 206
+                if resume and not resuming:
+                    logger.info('[DDL-RESUME] Server does not support resuming - restarting download from the beginning.')
+                if length and length.isdigit():
+                    expected = int(length) + (resume if resuming else 0)
+                elif remote_filesize:
+                    expected = remote_filesize
+                else:
+                    raise DDLError(
+                        'Unable to retrieve remote file size - this is usually due to the page being behind a'
+                        ' different click-bait/ad page. Considering this particular download as invalid.'
+                    )
+                logger.fdebug('remote filesize: %s' % expected)
 
                 # write the filename to the db for tracking purposes...
-                myDB.upsert(
-                    'ddl_info',
-                    {'filename': filename, 'remote_filesize': remote_filesize},
-                    {'id': id},
-                )
+                myDB.upsert('ddl_info', {'filename': filename, 'remote_filesize': expected}, {'id': id})
 
-                if mylar.CONFIG.DDL_LOCATION is not None and not os.path.isdir(
-                    mylar.CONFIG.DDL_LOCATION
-                ):
-                    checkdirectory = mylar.filechecker.validateAndCreateDirectory(
-                        mylar.CONFIG.DDL_LOCATION, True
-                    )
-                    if not checkdirectory:
-                        logger.warn(
-                            '[ABORTING] Error trying to validate/create DDL download'
-                            ' directory: %s.' % mylar.CONFIG.DDL_LOCATION
-                        )
-                        return {
-                           "success": False,
-                           "filename": filename,
-                           "path": None,
-                           "link_type": link_type}
+                if mylar.CONFIG.DDL_LOCATION is not None and not os.path.isdir(mylar.CONFIG.DDL_LOCATION):
+                    if not mylar.filechecker.validateAndCreateDirectory(mylar.CONFIG.DDL_LOCATION, True):
+                        logger.warn('[ABORTING] Error trying to validate/create DDL download directory: %s.' % mylar.CONFIG.DDL_LOCATION)
+                        t.close()
+                        return self._ddl_failure(filename, link_type)
 
                 dst_path = os.path.join(mylar.CONFIG.DDL_LOCATION, filename)
+                if not resuming and os.path.exists(dst_path):
+                    logger.fdebug('%s already exists - resume not enabled - let us hammer thine' % dst_path)
+                    os.remove(dst_path)
+            except Exception:
+                t.close()
+                raise
 
-                t.headers['Accept-encoding'] = 'gzip'
-                if resume is not None:
-                    with open(dst_path, 'ab') as f:
-                        for chunk in t.iter_content(chunk_size=1024):
-                            if chunk:
-                                f.write(chunk)
-                                f.flush()
-
-                else:
-                    if os.path.exists(dst_path):
-                        logger.fdebug('%s already exists - resume not enabled - let us hammer thine' % dst_path)
-                        try:
-                            os.remove(dst_path)
-                        except Exception as e:
-                            file, ext = os.path.splitext(filename)
-                            filename = '%s.1%s' % (file, ext)
-                            dst_path = os.path.join(mylar.CONFIG.DDL_LOCATION, filename)
-                            logger.warn(
-                                '[ERROR: %s] Unable to remove already existing file.'
-                                ' Creating tmp file @%s so it can download.' % (e, filename)
-                            )
-
-                    with open(dst_path, 'wb') as f:
-                        for chunk in t.iter_content(chunk_size=1024):
-                            if chunk:
-                                f.write(chunk)
-                                f.flush()
+            file_url = t.url or link
+            self._stream_to_file(t, dst_path, resuming, expected, file_url)
 
         except requests.exceptions.Timeout as e:
-            logger.error('[ERROR] download has timed out due to inactivity...: %s', e)
-            mylar.DDL_LOCK = False
-            return {
-               "success": False,
-               "filename": filename,
-               "path": None,
-               "link_type": link_type}
-
+            logger.error('[ERROR] download has timed out due to inactivity...: %s' % e)
+            return self._ddl_failure(filename, link_type)
+        except DDLError as e:
+            logger.warn('[DDL] %s' % e)
+            failure = self._ddl_failure(filename, link_type)
+            if e.rate_limited:
+                if link_type in MAIN_LINK_TYPES:
+                    start_main_cooldown('Rate limited (HTTP 429) by the GetComics download server')
+                # tells the queue to wait and retry rather than fail the issue when there's no other host
+                failure.update(rate_limited=True, retry_after=e.retry_after)
+            return failure
         except Exception as e:
             logger.error('[ERROR] %s' % e)
-            mylar.DDL_LOCK = False
-            return {
-               "success": False,
-               "filename": filename,
-               "path": None,
-               "link_type": link_type}
-        else:
-            mylar.DDL_LOCK = False
-            return self.zip_zip(id, dst_path, filename)
+            return self._ddl_failure(filename, link_type)
 
+        return self.zip_zip(id, dst_path, filename)
+
+    def _stream_to_file(self, t, dst_path, append, expected, file_url):
+        """Write the response to dst_path. When the connection drops or stalls (60s without data) before
+        `expected` bytes arrived, reconnect and resume from the bytes already on disk. Gives up after
+        DOWNLOAD_ATTEMPTS reconnects in a row that brought no new data; the partial file is kept so a
+        later resume (eg. after a restart) can still use it."""
+        stalled = 0
+        while True:
+            before = os.path.getsize(dst_path) if append and os.path.exists(dst_path) else 0
+            error = None
+            try:
+                with t, open(dst_path, 'ab' if append else 'wb') as f:
+                    for chunk in t.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            f.write(chunk)
+            except requests.exceptions.RequestException as e:
+                error = e
+            have = os.path.getsize(dst_path)
+            if have == expected:
+                return
+            if have > expected:
+                raise DDLError('received %s bytes but expected %s' % (have, expected))
+            stalled = 0 if have > before else stalled + 1
+            if stalled >= DOWNLOAD_ATTEMPTS:
+                raise DDLError('incomplete download - received %s of %s bytes' % (have, expected))
+            wait = _backoff(stalled)
+            logger.info('[DDL] Download interrupted at %s of %s bytes (%s) - resuming in %ss.'
+                        % (have, expected, error or 'connection closed early', wait))
+            _sleep(wait)
+            t = self._open_with_retries(file_url, have)
+            append = t.status_code == 206
+            if not append:
+                logger.info('[DDL-RESUME] Server does not support resuming - restarting download from the beginning.')
 
     def zip_zip(self, id, dst_path, filename):
-        if os.path.isfile(dst_path):
-            if dst_path.endswith('.zip'):
-                new_path = os.path.join(
-                    mylar.CONFIG.DDL_LOCATION, re.sub('.zip', '', filename).strip()
-                )
-                logger.info(
-                    'Zip file detected.'
-                    ' Unzipping into new modified path location: %s' % new_path
-                )
-                try:
-                    zip_f = zipfile.ZipFile(dst_path, 'r')
-                    zip_f.extractall(new_path)
-                    zip_f.close()
-                except Exception as e:
-                    logger.warn(
-                        '[ERROR: %s] Unable to extract zip file: %s' % (e, new_path)
-                    )
-                    return {"success": False, "filename": filename, "path": None}
-                else:
-                    try:
-                        os.remove(dst_path)
-                    except Exception as e:
-                        logger.warn(
-                            '[ERROR: %s] Unable to remove zip file from %s after'
-                            ' extraction.' % (e, dst_path)
-                        )
-                    filename = None
-            else:
-                new_path = dst_path
-            return {"success": True, "filename": filename, "path": new_path}
+        if not os.path.isfile(dst_path):
+            return {"success": False, "filename": filename, "path": None}
+        if not dst_path.lower().endswith('.zip'):
+            return {"success": True, "filename": filename, "path": dst_path}
 
-        mylar.DDL_LOCK = False
-        return {"success": False, "filename": filename, "path": None}
+        new_path = os.path.join(os.path.dirname(dst_path), os.path.splitext(os.path.basename(filename))[0].strip())
+        logger.info('Zip file detected. Unzipping into new modified path location: %s' % new_path)
+        try:
+            with zipfile.ZipFile(dst_path, 'r') as zip_f:
+                bad = zip_f.testzip()
+                if bad is not None:
+                    raise zipfile.BadZipFile('CRC error in %s' % bad)
+                zip_f.extractall(new_path)
+        except Exception as e:
+            logger.warn('[ERROR: %s] Unable to extract zip file: %s' % (e, new_path))
+            shutil.rmtree(new_path, ignore_errors=True)
+            return {"success": False, "filename": filename, "path": None}
+        try:
+            os.remove(dst_path)
+        except Exception as e:
+            logger.warn('[ERROR: %s] Unable to remove zip file from %s after extraction.' % (e, dst_path))
+        return {"success": True, "filename": None, "path": new_path}
 
     def check_for_pack(self, title, issue_in_pack=None):
+        # an odd title mustn't abort the whole search page: one that can't be parsed isn't treated as a pack
+        try:
+            return self._check_for_pack(title, issue_in_pack)
+        except Exception as e:
+            logger.warn('[GC-PACK] Unable to parse %r (%s) - treating it as a single release, not a pack.' % (title, e))
+            return {'title': title, 'filename': title, 'series': title, 'year': None, 'pack': False,
+                    'volume': None, 'annuals': False, 'gc_booktype': 'issue', 'issues': 'None'}
+
+    def _check_for_pack(self, title, issue_in_pack=None):
 
         og_title = title
 
@@ -1403,6 +1646,10 @@ class GC(object):
 
         volume_issues = None
         title_length = len(title)
+
+        def at(i):
+            # the character at i of the title as it is now, '' when i is outside it
+            return title[i] if -len(title) <= i < len(title) else ''
 
         # find the year
         year_check = re.search(r'(\d{4}-\d{4})', title, flags=re.I)
@@ -1423,7 +1670,7 @@ class GC(object):
             #logger.fdebug('year range: %s' % year)
 
         if year is not None:
-            title = re.sub(year, '', title).strip()
+            title = re.sub(re.escape(year), '', title).strip()
             title = re.sub(r'\(\)', '', title).strip()
 
         issfind_st = title.find('#')
@@ -1435,7 +1682,7 @@ class GC(object):
             issfind_en = title.find('-')
             #logger.fdebug('issfind_en: %s' % issfind_en)
             #logger.fdebug('issfind_en-2: %s' % issfind_en -2)
-            if title[issfind_en -2].isdigit():
+            if at(issfind_en - 2).isdigit():
                 issfind_st = issfind_en -2
                 #logger.fdebug('issfind_st: %s' % issfind_st)
             #logger.fdebug('rfind: %s' % title.lower().rfind('vol'))
@@ -1450,7 +1697,7 @@ class GC(object):
 
         #logger.fdebug('issfind_en: %s' % issfind_en)
         if issfind_en != -1:
-            if all([title[issfind_en + 1] == ' ', title[issfind_en + 2].isdigit()]):
+            if all([at(issfind_en + 1) == ' ', at(issfind_en + 2).isdigit()]):
                 iss_en = title.find(' ', issfind_en + 2)
                 #logger.info('iss_en: %s [%s]' % (iss_en, title[iss_en +2]))
                 if iss_en == -1:
@@ -1474,13 +1721,15 @@ class GC(object):
                             gc_booktype = 'TPB/GN/HC/One-Shot'
                         tpb = True
                     #else:
-                    t1 = title.lower().rfind('volume')
+                    # the series' volume comes before the issue range; a 'Vol.' after it belongs to extras
+                    # (Alias #1 - 28 + TPB Vol. 2 - 3)
+                    t1 = title.lower().rfind('volume', 0, issfind_st)
                     vcheck = 'volume'
                     if t1 == -1:
-                        t1 = title.lower().rfind('vol.')
+                        t1 = title.lower().rfind('vol.', 0, issfind_st)
                         vcheck = 'vol.'
                         if t1 == -1:
-                            t1 = title.lower().rfind('vol')
+                            t1 = title.lower().rfind('vol', 0, issfind_st)
                             vcheck = 'vol'
                     if t1 != -1:
                         #logger.fdebug('vcheck: %s' % (len(vcheck)))
@@ -1495,10 +1744,15 @@ class GC(object):
 
                     pack = True
                     logger.fdebug('issues: %s' % issues)
-            elif title[issfind_en + 1].isdigit():
+            elif issfind_en + 1 < len(title) and title[issfind_en + 1].isdigit():
+                # a range without spaces (#1-4)
                 iss_en = title.find(' ', issfind_en + 1)
+                hashed = title[issfind_st] == '#'
+                if iss_en == -1 and hashed:
+                    iss_en = len(title)   # the range ends the title: X-Men 92 #1-4 (2016)
                 if iss_en != -1:
-                    issues = title[issfind_st + 1 : iss_en]
+                    # keep the '#' when there is one, as a spaced range does
+                    issues = title[issfind_st if hashed else issfind_st + 1 : iss_en]
                     pack = True
 
 
@@ -1512,12 +1766,12 @@ class GC(object):
             #logger.fdebug('title[issfind_en-1]: %s' % title[issfind_en -1])
             if all(
                    [
-                       title[issfind_en + 1] == ' ',
-                       title[issfind_en + 2].isdigit(),
+                       at(issfind_en + 1) == ' ',
+                       at(issfind_en + 2).isdigit(),
                    ]
             ) and all(
                    [
-                       title[issfind_en -1] == ' ',
+                       at(issfind_en - 1) == ' ',
                    ]
             ):
                 spaces = [m.start() for m in re.finditer(' ', title)]
@@ -1566,8 +1820,8 @@ class GC(object):
                     series = '%s'.strip() % (title[:f_iss-1])
                     #logger.fdebug('changed_title: %s' % series)
             #logger.fdebug('title: %s' % title)
-            issues = r'%s' % issues
-            title = re.sub(issues, '', title).strip()
+            issues = '%s' % issues   # later code expects a string (None -> 'None')
+            title = re.sub(re.escape(issues), '', title).strip()
             # kill any brackets in the issue line here.
             #logger.fdebug('issues-before: %s' % issues)
             issues = re.sub(r'[\(\)\[\]]', '', issues).strip()
@@ -1577,26 +1831,49 @@ class GC(object):
 
             og_series = series
 
+            # '(Annual)' names an annuals-only pack: keep the word, the brackets go below
+            title = re.sub(r'\((Annuals?)\)', r'\1', title, flags=re.I)
+
             crap = re.findall(r"\(.*?\)", title)
             for c in crap:
-                title = re.sub(c, '', title).strip()
+                title = title.replace(c, '').strip()
             if crap:
                 title= re.sub(r'[\(\)\[\]]', '', title).strip()
+
+            if pack is True:
+                # annuals that come with the main issues, with or without their own range:
+                # '+ Annual', '+ Annuals', '+ Annuals #1 - 9'
+                with_annuals = re.search(r'\s*\+\s*Annuals?\b(?:\s*#?\s*\d+\s*-\s*\d+)?', title, flags=re.I)
+                if with_annuals:
+                    annuals = True
+                    title = ('%s %s' % (title[:with_annuals.start()], title[with_annuals.end():])).strip()
+
+            # a run of issues with trades thrown in (#1 - 33 + TPBs, #1 - 28 + TPB Vol. 2 - 3) is still a pack of
+            # issues: the extras come off the name and don't make it a TPB
+            issue_pack = pack is True and issues.startswith('#')
+            if issue_pack:
+                title = re.sub(r'\s*\+\s*(?:TPBs?|Deluxe Books)\b(?:\s*Vol(?:ume)?\.?\s*\d+(?:\s*-\s*\d+)?)?', ' ',
+                               title, flags=re.I).strip()
 
             pr = [x for x in self.pack_receipts if x in title]
             nott = title
             for x in pr:
                 #logger.fdebug('removing %s from %s' % (x, title))
                 try:
-                    if x == 'TPB':
+                    if x == 'TPB' and not issue_pack:
                         if gc_booktype is None:
                             gc_booktype = 'TPB'
                         tpb = True
                     # may have to put HC/GN/One_shot in here as well...
                     if 'Annual' in x:
                         annuals = True
-                    if ' &' in x and title.rfind(x) <= len(title) + 3:
-                        x = title[title.rfind(x):]
+                    if ' &' in x:
+                        # '& Special', '& Annuals' etc. are extras in the pack; any other '&' is part of the
+                        # name (Superman & Bugs Bunny)
+                        extra = title[title.rfind(x):]
+                        if not re.match(r'\s*&\s*(Specials?|Annuals?|One[- ]Shots?|TPBs?|Extras?)\s*$', extra, flags=re.I):
+                            continue
+                        x = extra
                     nt = nott.replace(x, '').strip()
                     #logger.fdebug('[%s] new nott: %s' % (x, nott))
                 except Exception as e:
@@ -1627,8 +1904,13 @@ class GC(object):
             #logger.fdebug('final title: %s' % (title))
 
             if volume_label:
-                series = re.sub(volume_label, '', series, flags=re.I).strip()
+                series = re.sub(re.escape(volume_label), '', series, flags=re.I)
+                series = re.sub(r'\s+', ' ', series).strip()
                 volume_label = re.sub('[^0-9]', '', volume_label).strip()
+
+            if pack is True and not issues.startswith('#'):
+                # a run of collected books: Deadpool & Cable Ultimate Collection Book 1 - 3
+                series = re.sub(r'\s+Books?$', '', series, flags=re.I)
 
             if tpb and gc_booktype is None:
                 gc_booktype = 'TPB'

@@ -24,36 +24,86 @@ import sys
 import calendar
 
 import mylar
-from mylar import db, logger, helpers, filechecker
+from mylar import db, logger, helpers, filechecker, libraryroot
+import mylar.retag
+
+def _mass_refresh_item(item, source_queue):
+    time.sleep(3)
+    r_mode = item.get('r_mode') if isinstance(item, dict) else None
+    if not isinstance(item, dict):
+        # a bare ComicID
+        item = {'comicid': item, 'comicname': None, 'seriesyear': None}
+
+    if r_mode == 'updateissuedata':
+        logger.info('[MASS-REFRESH][WEEKLY-UPDATER] Now updating series data for %s (%s) [%s] ' % (item.get('comicname'), item.get('seriesyear'), item['comicid']))
+        mylar.GLOBAL_MESSAGES = {'status': 'success', 'comicname': item.get('comicname'), 'seriesyear': item.get('seriesyear'), 'comicid': item['comicid'], 'tables': 'both', 'message': 'Now refreshing %s (%s)' % (item.get('comicname'), item.get('seriesyear'))}
+        tags_before = mylar.retag.safe_snapshot(item['comicid'])
+        mylar.importer.updateissuedata(item['comicid'], item.get('comicname'), calledfrom=item.get('calledfrom'), serieslast_updated=item.get('serieslast_updated'))
+        mylar.retag.retag_changed(item['comicid'], tags_before)
+    elif r_mode == 'manualannual':
+        logger.info('[MASS-REFRESH][WEEKLY-UPDATER][AnnualID:%s] Now updating series data for %s (%s) [%s] ' % (item['manual_comicid'], item.get('comicname'), item.get('seriesyear'), item['comicid']))
+        mylar.GLOBAL_MESSAGES = {'status': 'success', 'comicname': item.get('comicname'), 'seriesyear': item.get('seriesyear'), 'comicid': item['comicid'], 'tables': 'both', 'message': 'Now refreshing %s (%s)' % (item.get('comicname'), item.get('seriesyear'))}
+        mylar.importer.manualAnnual(item['manual_comicid'], item.get('comicname'), comicyear=item.get('seriesyear'), comicid=item['comicid'], forceadd=True, serieslast_updated=item.get('serieslast_updated'))
+    else:
+        logger.info('[MASS-REFRESH][1/%s] Now refreshing %s (%s) [%s] ' % (mylar.REFRESH_QUEUE.qsize()+1, item.get('comicname'), item.get('seriesyear'), item['comicid']))
+        mylar.GLOBAL_MESSAGES = {'status': 'success', 'comicname': item.get('comicname'), 'seriesyear': item.get('seriesyear'), 'comicid': item['comicid'], 'tables': 'both', 'message': 'Now refreshing %s (%s)' % (item.get('comicname'), item.get('seriesyear'))}
+        dbUpdate([item['comicid']], calledfrom='refresh')
+
+
+_mass_refresh_worker = None
+
+
+def mass_refresh_worker():
+    global _mass_refresh_worker
+    if _mass_refresh_worker is None:
+        from mylar.queues.utils import OnDemandWorker
+        _mass_refresh_worker = OnDemandWorker('mass-refresh', [mylar.REFRESH_QUEUE], _mass_refresh_item, thread_attr='MASS_REFRESH')
+    return _mass_refresh_worker
+
 
 def addvialist(queue):
-    while True:
-        if queue.qsize() >= 1:
-            time.sleep(3)
-            item = queue.get(True)
-            #logger.fdebug('addvialist - item: %s' % (item,))
-            if item == 'exit':
-                break
-            try:
-                r_mode = item['r_mode']
-            except Exception:
-                r_mode = None
-
-            if r_mode == 'updateissuedata':
-                logger.info('[MASS-REFRESH][WEEKLY-UPDATER] Now updating series data for %s (%s) [%s] ' % (item['comicname'], item['seriesyear'], item['comicid']))
-                mylar.GLOBAL_MESSAGES = {'status': 'success', 'comicname': item['comicname'], 'seriesyear': item['seriesyear'], 'comicid': item['comicid'], 'tables': 'both', 'message': 'Now refreshing %s (%s)' % (item['comicname'], item['seriesyear'])}
-                mylar.importer.updateissuedata(item['comicid'], item['comicname'], calledfrom=item['calledfrom'], serieslast_updated=item['serieslast_updated'])
-            elif r_mode == 'manualannual':
-                logger.info('[MASS-REFRESH][WEEKLY-UPDATER][AnnualID:%s] Now updating series data for %s (%s) [%s] ' % (item['manual_comicid'], item['comicname'], item['seriesyear'], item['comicid']))
-                mylar.GLOBAL_MESSAGES = {'status': 'success', 'comicname': item['comicname'], 'seriesyear': item['seriesyear'], 'comicid': item['comicid'], 'tables': 'both', 'message': 'Now refreshing %s (%s)' % (item['comicname'], item['seriesyear'])}
-                mylar.importer.manualAnnual(item['manual_comicid'], item['comicname'], comicyear=item['seriesyear'], comicid=item['comicid'], forceadd=True, serieslast_updated=item['serieslast_updated'])
-            else:
-                logger.info('[MASS-REFRESH][1/%s] Now refreshing %s (%s) [%s] ' % (queue.qsize()+1, item['comicname'], item['seriesyear'], item['comicid']))
-                mylar.GLOBAL_MESSAGES = {'status': 'success', 'comicname': item['comicname'], 'seriesyear': item['seriesyear'], 'comicid': item['comicid'], 'tables': 'both', 'message': 'Now refreshing %s (%s)' % (item['comicname'], item['seriesyear'])}
-                dbUpdate([item['comicid']], calledfrom='refresh')
-        else:
-            mylar.REFRESH_QUEUE.put('exit')
+    """Kept for compatibility - process everything currently queued in this thread."""
+    from mylar.queues.utils import OnDemandWorker
+    OnDemandWorker('mass-refresh', [queue], _mass_refresh_item)._run()
     return False
+
+def series_recent_status(row, today=None):
+    """'Continuing', 'Ended', 'Loading' or 'Unknown' for a comics row (LatestDate, ComicPublished,
+    ForceContinuing, NewPublish).
+
+    Continuing: forced, or published to the present / this year with a new issue in the last
+    55 days (or NewPublish set). Anything else with dates is Ended.
+    """
+    today = today or datetime.date.today()
+    latestdate = row['LatestDate']
+    published = row['ComicPublished']
+    if latestdate is None:
+        return 'Loading'
+    if published is None or published == '':
+        return 'Unknown'
+    if row['ForceContinuing'] == 1:
+        return 'Continuing'
+    if 'present' in published.lower() or str(today.year) in latestdate:
+        if row['NewPublish']:
+            return 'Continuing'
+        try:
+            c_date = datetime.date(int(latestdate[:4]), int(latestdate[5:7]), 1)
+        except ValueError:
+            return 'Unknown'
+        return 'Continuing' if (today - c_date).days < 55 else 'Ended'
+    return 'Ended'
+
+
+def refresh_interval_hours(row, today=None):
+    """Hours between scheduled refreshes of a series: REFRESH_CACHE days, or REFRESH_CACHE_ENDED
+    days for one that has ended (its data rarely changes; a new issue on the weekly pull list
+    still refreshes it at once)."""
+    days = mylar.CONFIG.REFRESH_CACHE
+    ended_days = mylar.CONFIG.REFRESH_CACHE_ENDED or 0
+    if ended_days > days and series_recent_status(row, today) == 'Ended':
+        days = ended_days
+    return days * 24
+
 
 def dbUpdate(ComicIDList=None, calledfrom=None, sched=False):
     if mylar.IMPORTLOCK:
@@ -66,26 +116,7 @@ def dbUpdate(ComicIDList=None, calledfrom=None, sched=False):
             comiclist = []
             completelist = myDB.select("SELECT LatestDate, ComicPublished, ForceContinuing, NewPublish, LastUpdated, ComicID, ComicName, Corrected_SeriesYear, Corrected_Type, ComicYear, Status from comics WHERE Status='Active' or Status='Loading' order by LastUpdated DESC, LatestDate ASC")
             for comlist in completelist:
-                if comlist['LatestDate'] is None:
-                    recentstatus = 'Loading'
-                elif comlist['ComicPublished'] is None or comlist['ComicPublished'] == '' or comlist['LatestDate'] is None:
-                    recentstatus = 'Unknown'
-                elif comlist['ForceContinuing'] == 1:
-                    recentstatus = 'Continuing'
-                elif 'present' in comlist['ComicPublished'].lower() or (helpers.today()[:4] in comlist['LatestDate']):
-                    latestdate = comlist['LatestDate']
-                    c_date = datetime.date(int(latestdate[:4]), int(latestdate[5:7]), 1)
-                    n_date = datetime.date.today()
-                    recentchk = (n_date - c_date).days
-                    if comlist['NewPublish']:
-                        recentstatus = 'Continuing'
-                    else:
-                        if recentchk < 55:
-                            recentstatus = 'Continuing'
-                        else:
-                            recentstatus = 'Ended'
-                else:
-                    recentstatus = 'Ended'
+                recentstatus = series_recent_status(comlist)
 
                 if recentstatus == 'Continuing':
                     comiclist.append({"LatestDate":            comlist['LatestDate'],
@@ -98,7 +129,7 @@ def dbUpdate(ComicIDList=None, calledfrom=None, sched=False):
                                       "Corrected_Type":        comlist['Corrected_Type']})
 
         else:
-            comiclist = myDB.select("SELECT LatestDate, LastUpdated, ComicID, ComicName, ComicYear, Corrected_SeriesYear, Corrected_Type, Status from comics WHERE Status='Active' or Status='Loading' order by LastUpdated DESC, latestDate ASC")
+            comiclist = myDB.select("SELECT LatestDate, ComicPublished, ForceContinuing, NewPublish, LastUpdated, ComicID, ComicName, ComicYear, Corrected_SeriesYear, Corrected_Type, Status from comics WHERE Status='Active' or Status='Loading' order by LastUpdated DESC, latestDate ASC")
     else:
         comiclist = []
         comiclisting = ComicIDList
@@ -107,6 +138,11 @@ def dbUpdate(ComicIDList=None, calledfrom=None, sched=False):
 
     if all([sched is False, calledfrom is None]):
         logger.info('Starting update for %i active comics' % len(comiclist))
+
+    if ComicIDList is None and (mylar.CONFIG.REFRESH_CACHE_ENDED or 0) > mylar.CONFIG.REFRESH_CACHE:
+        ended = sum(1 for c in comiclist if 'ComicPublished' in c.keys() and series_recent_status(c) == 'Ended')
+        logger.info('[REFRESH] %s ended series are refreshed every %s days, the other %s every %s days.'
+                    % (ended, mylar.CONFIG.REFRESH_CACHE_ENDED, len(comiclist) - ended, mylar.CONFIG.REFRESH_CACHE))
 
     cnt = 1
 
@@ -138,7 +174,7 @@ def dbUpdate(ComicIDList=None, calledfrom=None, sched=False):
                 n_date = datetime.datetime.now()
                 absdiff = abs(n_date - c_obj_date)
                 hours = (absdiff.days * 24 * 60 * 60 + absdiff.seconds) / 3600.0
-                cache_hours = mylar.CONFIG.REFRESH_CACHE * 24
+                cache_hours = refresh_interval_hours(comic) if 'ComicPublished' in comic.keys() else mylar.CONFIG.REFRESH_CACHE * 24
                 if hours < cache_hours:
                     #logger.fdebug('%s [%s] Was refreshed less than %s hours ago. Skipping Refresh at this time.' % (ComicName, ComicID, cache_hours))
                     cnt +=1
@@ -168,7 +204,7 @@ def dbUpdate(ComicIDList=None, calledfrom=None, sched=False):
             if ComicID[:1] == "G":
                 mylar.importer.GCDimport(ComicID)
             else:
-                cchk = importer.addComictoDB(ComicID, mismatch)
+                cchk = mylar.importer.addComictoDB(ComicID, mismatch)
         else:
             if mylar.CONFIG.CV_ONETIMER == 1:
                 #if sched is True:
@@ -230,12 +266,16 @@ def dbUpdate(ComicIDList=None, calledfrom=None, sched=False):
                         last_issuedate = lastissuedate['ReleaseDate']
 
                 if whack == False:
+                    tags_before = mylar.retag.safe_snapshot(ComicID)
                     chkstatus = mylar.importer.addComictoDB(ComicID, mismatch, calledfrom='dbupdate', annload=annload, csyear=csyear, fixed_type=fixed_type)
                     if chkstatus['status'] == 'complete':
                         #delete the data here if it's all valid.
                         logger.fdebug("Deleting all old issue data to make sure new data is clean...")
                         myDB.action('DELETE FROM issues WHERE ComicID=?', [ComicID])
-                        myDB.action('DELETE FROM annuals WHERE ComicID=?', [ComicID])
+                        if mylar.CONFIG.ANNUALS_ON:
+                            # with integration off the annual check is skipped, so there is nothing to re-add:
+                            # keep the existing rows rather than wiping them on every refresh.
+                            myDB.action('DELETE FROM annuals WHERE ComicID=?', [ComicID])
                         mylar.importer.issue_collection(chkstatus['issuedata'], nostatus='True', serieslast_updated=lastupdated)
                         #need to update annuals at this point too....
                         if chkstatus['anndata'] is not None:
@@ -352,7 +392,7 @@ def dbUpdate(ComicIDList=None, calledfrom=None, sched=False):
                             except (RuntimeError, TypeError, ValueError, OSError) as e:
                                 logger.warn('Something is out of whack somewhere with the series: %s' % e)
                                 #if it's an annual (ie. deadpool-2011 ) on a refresh will throw index errors for some reason.
-                            except:
+                            except Exception:
                                 logger.warn('Unexpected Error: %s' % sys.exc_info()[0])
                                 raise
 
@@ -453,6 +493,7 @@ def dbUpdate(ComicIDList=None, calledfrom=None, sched=False):
 
                     logger.info('I have added ' + str(len(newiss)) + ' new issues for this series that were not present before.')
                     forceRescan(ComicID)
+                    mylar.retag.retag_changed(ComicID, tags_before)
 
                     #series.json updater here (after all data written out)
                     if not calledfrom == 'json_api' and mylar.CONFIG.SERIES_METADATA_LOCAL is True:
@@ -801,7 +842,7 @@ def weekly_update(ComicName, IssueNumber, CStatus, CID, weeknumber, year, altiss
                 cidissueid = CID['IssueID']
             else:
                 cidissueid = None
-        except:
+        except Exception:
             cidissueid = None
 
         logger.info('CStatus:' + str(CStatus))
@@ -1040,7 +1081,7 @@ def foundsearch(ComicID, IssueID, mode=None, down=None, provider=None, SARC=None
                 try:
                     newValue['weeknumber'] = chkit['weeknumber']
                     newValue['year'] = chkit['year']
-                except:
+                except Exception:
                     pass
 
             myDB.upsert("oneoffhistory", newValue, ctlVal)
@@ -1120,6 +1161,12 @@ def forceRescan(ComicID, archive=None, module=None, recheck=False):
     myDB = db.DBConnection()
     # file check to see if issue exists
     rescan = myDB.selectone('SELECT * FROM comics WHERE ComicID=?', [ComicID]).fetchone()
+    # with the library share unmounted every file looks missing, and the rescan would turn
+    # every Downloaded issue into Archived - leave the series alone until the library is back.
+    unavailable = libraryroot.library_unavailable(archive or rescan['ComicLocation'], expect_content=True)
+    if unavailable:
+        logger.warn('%s Skipping the rescan of %s (%s): %s. Statuses are left as they are.' % (module, rescan['ComicName'], rescan['ComicYear'], unavailable))
+        return
     if rescan['AlternateSearch'] is not None:
         altnames = rescan['AlternateSearch'] + '##'
     else:
@@ -1670,7 +1717,7 @@ def forceRescan(ComicID, archive=None, module=None, recheck=False):
                         writeit = False
                     else:
                         iss_id = reiss['IssueID']
-            except:
+            except Exception:
                 logger.warn(module + ' An error occured trying to get the relevant issue data. This is probably due to the series not having proper issue data.')
                 logger.warn(module + ' you should either Refresh the series, and/or submit an issue on github in regards to the series and the error.')
                 return
@@ -2170,7 +2217,7 @@ def watchlist_updater(calledfrom=None, sched=False):
             if row['ReleaseComicID'] is not None and all(['ComicID' not in row['ComicName'], row['Status'] != 'Loading', row['ComicName'] is not None]):
                 library[row['ReleaseComicID']] = {'comicid':     row['ComicID'],
                                                   'status':      row['Status']}
-        except:
+        except Exception:
             pass
 
     if len(popthecheck) > 0:

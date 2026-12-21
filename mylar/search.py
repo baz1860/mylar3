@@ -30,7 +30,9 @@ from mylar import (
     nzbget,
     search_filer,
     getcomics,
+    ddl_misscache,
     downloaders,
+    retry_download,
 )
 from mylar.downloaders import external_server as exs
 from mylar.downloaders import airdcpp
@@ -38,7 +40,6 @@ from mylar.downloaders import airdcpp
 import feedparser
 import requests
 import os
-import errno
 import sys
 import re
 import time
@@ -53,6 +54,75 @@ import shutil
 from operator import itemgetter
 from wsgiref.handlers import format_date_time
 import traceback
+import threading
+
+
+
+# (connect, read) seconds for indexer requests - without a timeout a hung indexer stalls every search
+PROVIDER_TIMEOUT = (30, 90)
+
+
+LOGIN_REDIRECT = ('redirected to the login page - the API key or user ID (UID) for this provider was not'
+                  ' accepted (the UID is the numeric user id, not the username)')
+
+
+def sent_to_login(response):
+    """True if the indexer redirected the request to its website login page instead of answering it.
+
+    Some indexers (eg. althub) do this, rather than returning a newznab error, when a download link's key or
+    user id is not recognised; the login page may then be blocked by Cloudflare, so it arrives as a 403."""
+    urls = [getattr(h, 'headers', {}).get('location', '') or '' for h in (getattr(response, 'history', None) or [])]
+    urls.append(getattr(response, 'url', '') or '')
+    return any(re.search(r'/login\b', u, re.I) for u in urls if isinstance(u, str))
+
+
+def nzb_download_problem(response):
+    """Why a downloaded 'nzb' is unusable, or None if it looks like a real nzb."""
+    if sent_to_login(response):
+        return '%s (HTTP %s)' % (LOGIN_REDIRECT, response.status_code)
+    if response.status_code != 200:
+        return 'HTTP %s' % response.status_code
+    raw = response.content[:4096].lstrip()
+    head = raw.lower()
+    if b'<nzb' in head:
+        return None
+    if b'<error' in head:
+        m = re.search(rb'description="([^"]*)"', raw, re.I)
+        return 'indexer returned an error: %s' % (m.group(1).decode('utf-8', 'replace') if m else raw[:200].decode('utf-8', 'replace'))
+    return 'response is not an nzb file'
+
+
+def provider_http_problem(status_code, response=None):
+    """Reason to temporarily block a provider for this HTTP status, or None if the response is usable."""
+    if response is not None and sent_to_login(response):
+        return 'Access denied: %s (HTTP %s)' % (LOGIN_REDIRECT, status_code)
+    if status_code in (401, 403):
+        return 'Access denied (HTTP %s) - check the API key and user ID (UID) for this provider' % status_code
+    if status_code == 429:
+        return 'Rate limited (HTTP 429)'
+    if status_code == 404 or status_code >= 500:
+        return 'Unavailable Indexer (HTTP %s)' % status_code
+    return None
+
+def numbered_booktype(booktype, comicid):
+    """The book type to search with: a 'One-Shot' series with more than one issue is searched as 'Print'.
+
+    A one-shot is searched by name and year alone, without an issue number. ComicVine's type guess is
+    sometimes wrong for a whole run (eg. Ghost Rider (2022), 21 issues, typed One-Shot): every issue then
+    grabs whatever matches the name - often a collected edition - and the download is filed as a duplicate
+    of issue #1, leaving the issue Snatched for good.
+    """
+    if booktype != 'One-Shot' or comicid in (None, ''):
+        return booktype
+    try:
+        row = db.DBConnection().selectone('SELECT count(*) AS n FROM issues WHERE ComicID=?', [str(comicid)]).fetchone()
+    except Exception as e:
+        logger.fdebug('[SEARCH] Unable to count the issues of ComicID %s: %s' % (comicid, e))
+        return booktype
+    if row is not None and row['n'] > 1:
+        logger.fdebug('[SEARCH] ComicID %s is typed One-Shot but has %s issues - searching by issue number.' % (comicid, row['n']))
+        return 'Print'
+    return booktype
 
 
 def search_init(
@@ -84,6 +154,7 @@ def search_init(
 ):
 
     mylar.COMICINFO = []
+    booktype = numbered_booktype(booktype, ComicID)
     #unaltered_ComicName = None
     #if filesafe:
     #    if filesafe != ComicName and smode != 'want_ann':
@@ -222,7 +293,7 @@ def search_init(
                     cmloopit = 2
                 else:
                     cmloopit = 1
-        logger.info('cmloopit: %s' % cmloopit)
+        logger.fdebug('cmloopit: %s' % cmloopit)
         chktpb = 0
         if any([booktype == 'TPB', booktype =='HC', booktype == 'GN']):
             chktpb = 1
@@ -240,9 +311,11 @@ def search_init(
 
         checked_once = []
         prov_count = 0
+        # filled in by NZB_SEARCH so we know whether GetComics really came back empty
+        ddl_state = {}
 
         while tmp_prov_count > prov_count:
-            logger.info('tmp_prov_count: %s / prov_count: %s' % (tmp_prov_count,prov_count))
+            logger.fdebug('tmp_prov_count: %s / prov_count: %s' % (tmp_prov_count,prov_count))
             tmp_cmloopit = cmloopit
             while tmp_cmloopit >= 1:
                 if tmp_cmloopit == 4:
@@ -252,7 +325,7 @@ def search_init(
 
 
                 prov_order = provider_list['prov_order']
-                logger.info('checked_once: %s' %(checked_once,))
+                logger.fdebug('checked_once: %s' %(checked_once,))
                 if checked_once:
                     if prov_order[prov_count] in checked_once:
                         break
@@ -263,7 +336,7 @@ def search_init(
                 send_prov_count = tmp_prov_count - prov_count
                 newznab_host = None
                 torznab_host = None
-                logger.info('prov_order[prov_count]: %s' % (prov_order[prov_count],))
+                logger.fdebug('prov_order[prov_count]: %s' % (prov_order[prov_count],))
 
                 # this loads the previous runs from the db to ensure we're always persistant
                 searchprov = last_run_check(check=True)
@@ -368,7 +441,7 @@ def search_init(
                 #logger.fdebug('searchprov: %s' % (searchprov,))
                 # mark the currently active provider here.
                 current_prov = get_current_prov(searchprov)
-                logger.info('current_prov: %s' % (current_prov))
+                logger.fdebug('current_prov: %s' % (current_prov))
 
                 if all(
                          [
@@ -378,7 +451,13 @@ def search_init(
                     ):
                     break
 
-                logger.info('tmp_cmloopit: %s [Issue #:%s]' % (tmp_cmloopit, tmp_IssueNumber))
+                if (searchmode == 'api'
+                        and ''.join(current_prov.keys()) == 'DDL(GetComics)'
+                        and ddl_misscache.should_skip(IssueID, (StoreDate, IssueDate, digitaldate), manual=manual)):
+                    checked_once.append('DDL(GetComics)')
+                    break
+
+                logger.fdebug('tmp_cmloopit: %s [Issue #:%s]' % (tmp_cmloopit, tmp_IssueNumber))
 
                 scarios = {'tmp_IssueNumber': tmp_IssueNumber,
                            'ComicYear': ComicYear,
@@ -406,15 +485,16 @@ def search_init(
                            'chktpb': chktpb,
                            'ignore_booktype': ignore_booktype,
                            'smode': smode,
-                           'findit': findit
+                           'findit': findit,
+                           'ddl_state': ddl_state,
                          }
 
 
                 if searchmode == 'rss':
-                    logger.info('RSS searchmode enabled for %s' % ComicName)
+                    logger.fdebug('RSS searchmode enabled for %s' % ComicName)
                     scarios['RSS'] = 'yes'
                     for xx in gen_altnames(ComicName, AlternateSearch, filesafe, smode):
-                        logger.info('comicname searched for: %s' % ComicName)
+                        logger.fdebug('comicname searched for: %s' % ComicName)
                         if all([findit['status'] is False, not provider_blocked]):
                             scarios['ComicName'] = xx['ComicName']
                             scarios['unaltered_ComicName'] = xx['unaltered_ComicName']
@@ -424,18 +504,25 @@ def search_init(
                                 break
 
                 else:
-                    logger.info('API searchmode enabled for %s' % ComicName)
+                    logger.fdebug('API searchmode enabled for %s' % ComicName)
                     scarios['RSS'] = 'no'
+                    ddl_state.clear()
                     for xx in gen_altnames(ComicName, AlternateSearch, filesafe, smode):
-                        logger.info('comicname searched for: %s' % ComicName)
+                        logger.fdebug('comicname searched for: %s' % ComicName)
                         if all([findit['status'] is False, not provider_blocked]):
                             scarios['ComicName'] = xx['ComicName']
                             scarios['unaltered_ComicName'] = xx['unaltered_ComicName']
                             findit = search_the_matrix(scarios)
-                            logger.info('findit: %s' % (findit,))
+                            logger.fdebug('findit: %s' % (findit,))
                             if findit['status'] is True:
                                 logger.fdebug("findit = found!")
                                 break
+                    if all([findit['status'] is False,
+                            manual is not True,
+                            ''.join(current_prov.keys()) == 'DDL(GetComics)',
+                            ddl_state.get('searched'),
+                            not ddl_state.get('incomplete')]):
+                        ddl_misscache.record_miss(IssueID, ComicID)
 
                 if findit['status'] is True:
                     #logger.fdebug("findit = found!")
@@ -453,7 +540,7 @@ def search_init(
                           'Public Torrents',
                           'experimental',
                       ):
-                          logger.info('check_once check.')
+                          logger.fdebug('check_once check.')
                           checked_once.append(''.join(current_prov.keys()))
 
                 if current_prov.get('newznab'):
@@ -510,13 +597,13 @@ def search_init(
 
 
             prov_count += 1
-            logger.info('attempting to set %s to not being the active provider.'% (list(current_prov.keys())[0]))
+            logger.fdebug('attempting to set %s to not being the active provider.'% (list(current_prov.keys())[0]))
             if findit['lastrun'] != 0:
-               logger.info('setting last run to: %s' % (findit['lastrun']))
+               logger.fdebug('setting last run to: %s' % (findit['lastrun']))
                last_run_check(write={''.join(current_prov.keys()): {'active': False, 'lastrun': findit['lastrun'], 'type': current_prov[list(current_prov.keys())[0]]['type'], 'hits': current_prov[list(current_prov.keys())[0]]['hits'], 'id': current_prov[list(current_prov.keys())[0]]['id']}})
                #current_prov[list(current_prov.keys())[0]]['lastrun'] = findit['lastrun']
             current_prov[list(current_prov.keys())[0]]['active'] = False
-            logger.info('setting took. Current provider is: %s' % (current_prov,))
+            logger.fdebug('setting took. Current provider is: %s' % (current_prov,))
 
 
         srchloop += 1
@@ -536,6 +623,7 @@ def search_init(
         ):
             logger.fdebug('Adding this to the HAVE total for the series.')
             helpers.incr_snatched(ComicID)
+        ddl_misscache.clear(issueid=IssueID)
         return findit, list(current_prov.keys())[0]
     else:
         logger.fdebug('findit: %s' % findit)
@@ -700,7 +788,8 @@ def NZB_SEARCH(
     booktype=None,
     chktpb=0,
     ignore_booktype=False,
-    smode=None
+    smode=None,
+    ddl_state=None
 ):
 
     if any([allow_packs == 1, allow_packs == '1']) and all(
@@ -716,7 +805,7 @@ def NZB_SEARCH(
     if type(nzbprov) != str:
         nzbprov = list(nzbprov.keys())[0]
         provider_stat = provider_stat.get(list(provider_stat.keys())[0])
-    #logger.info('nzbprov: %s' % (nzbprov))
+    #logger.fdebug('nzbprov: %s' % (nzbprov))
     #logger.fdebug('provider_stat_after: %s' % (provider_stat))
     if nzbprov == 'experimental':
         apikey = 'none'
@@ -784,7 +873,7 @@ def NZB_SEARCH(
             'Shhh be very quiet...I\'m looking for %s using %s.' % (ComicName, tmpprov)
         )
     elif cmloopit != 4:
-        logger.info(
+        logger.fdebug(
             'Shhh be very quiet...I\'m looking for %s issue: %s (%s) using %s.'
             % (ComicName, issuedisplay, ComicYear, tmpprov)
         )
@@ -967,6 +1056,10 @@ def NZB_SEARCH(
                          'year':      comyear}
                 b = getcomics.GC(query=fline, provider_stat=provider_stat)
                 verified_matches = b.search(is_info=is_info)
+                if ddl_state is not None:
+                    ddl_state['searched'] = True
+                    if not b.search_complete:
+                        ddl_state['incomplete'] = True
             elif nzbprov == 'DDL(External)':
                 b = exs.MegaNZ(query='%s' % ComicName, provider_stat=provider_stat)
                 verified_matches = b.ddl_search(is_info=is_info)
@@ -1024,7 +1117,7 @@ def NZB_SEARCH(
                     ComicVersion,
                     oneoff,
                 )
-            logger.info('bb: %s' % (bb,))
+            logger.fdebug('bb: %s' % (bb,))
             if any([bb is None, bb == 'no results']):
                 verified_matches = 'no results'
             else:
@@ -1143,67 +1236,52 @@ def NZB_SEARCH(
                     # logger.fdebug('[SSL: ' + str(verify) + '] Search URL: ' + findurl)
                     logger.fdebug('[SSL: %s] Search URL: %s' % (verify, logsearch))
 
+                    if helpers.block_provider_check(tmpprov):
+                        # blocked earlier in this search (eg. a bad API key on the first query) - don't keep asking
+                        logger.fdebug('[%s] Provider is temporarily blocked - skipping this query.' % tmpprov)
+                        is_info['foundc']['status'] = False
+                        break
+
                     # check search time here
                     if localbypass is False and foundc['lastrun'] != 0:
                         diff = check_time(foundc['lastrun'])
                         if diff < pause_the_search:
-                            logger.warn('[PROVIDER-SEARCH-DELAY][%s] Waiting %s seconds before we search again...' % (nzbprov, (pause_the_search - int(diff))))
+                            logger.fdebug('[PROVIDER-SEARCH-DELAY][%s] Waiting %s seconds before we search again...' % (nzbprov, (pause_the_search - int(diff))))
                             time.sleep(pause_the_search - int(diff))
                         else:
                             logger.fdebug('[PROVIDER-SEARCH-DELAY][%s] Last search took place %s seconds ago. We\'re clear...' % (nzbprov, int(diff)))
 
                     try:
                         r = requests.get(
-                            findurl, params=payload, verify=verify, headers=headers
+                            findurl, params=payload, verify=verify, headers=headers, timeout=PROVIDER_TIMEOUT
                         )
-                        r.raise_for_status()
                     except requests.exceptions.Timeout as e:
                         logger.warn(
                             'Timeout occured fetching data from %s: %s' % (nzbprov, e)
                         )
                         is_info['foundc']['status'] = False
                         break
-                    except requests.exceptions.ConnectionError as e:
+                    except requests.exceptions.RequestException as e:
+                        # connection refused / DNS failure / reset - the indexer is unreachable right now
                         logger.warn(
                             'Connection error trying to retrieve data from %s: %s'
                             % (nzbprov, e)
                         )
-                        logger.warn(
-                            '[%s]Connection error trying to retrieve data from %s: %s'
-                            % (errno, nzbprov, e)
-                        )
-                        if any(
-                            [
-                                errno.ETIMEDOUT,
-                                errno.ECONNREFUSED,
-                                errno.EHOSTDOWN,
-                                errno.EHOSTUNREACH,
-                            ]
-                        ):
-                            helpers.disable_provider(tmpprov, 'Connection Refused.')
+                        helpers.disable_provider(tmpprov, 'Unreachable: %s' % type(e).__name__)
+                        logger.warn('Aborting search due to Provider unavailability')
                         is_info['foundc']['status'] = False
                         break
-                    except requests.exceptions.RequestException as e:
+                    blocked = provider_http_problem(r.status_code, r)
+                    if blocked:
                         logger.warn(
-                            '[%s]General Error fetching data from %s: %s'
-                            % (errno.errorcode, nzbprov, e)
+                            'Unable to retrieve search results from %s [Status Code returned: %s] - %s'
+                            % (tmpprov, r.status_code, blocked)
                         )
-                        if any(
-                            [
-                                errno.ETIMEDOUT,
-                                errno.ECONNREFUSED,
-                                errno.EHOSTDOWN,
-                                errno.EHOSTUNREACH,
-                            ]
-                        ):
-                            helpers.disable_provider(tmpprov, 'Connection Refused.')
-                            logger.warn(
-                                'Aborting search due to Provider unavailability'
-                            )
-                            is_info['foundc']['status'] = False
+                        helpers.disable_provider(tmpprov, blocked)
+                        is_info['foundc']['status'] = False
                         break
                     is_info['foundc']['lastrun'] = time.time()
-                    logger.info('setting lastrun for %s to %s' % (is_info['foundc']['provider'], time.ctime(is_info['foundc']['lastrun'])))
+                    logger.fdebug('setting lastrun for %s to %s' % (is_info['foundc']['provider'], time.ctime(is_info['foundc']['lastrun'])))
                     last_run_check(write={str(nzbprov): {'active': provider_stat['active'], 'lastrun': is_info['foundc']['lastrun'], 'type': provider_stat['type'], 'hits': provider_stat['hits']+1, 'id': provider_stat['id']}})
                     try:
                         if str(r.status_code) != '200':
@@ -1316,10 +1394,10 @@ def verification(verified_matches, is_info):
             #logger.fdebug('verified: %s' % (verified,))
             if verified['downloadit']:
                 try:
-                    if verified['chkit']:
-                        helpers.checkthe_id(ComicID, verified['chkit'])
-                except Exception:
-                    pass
+                    if verified.get('chkit'):   # only 32P results carry it
+                        helpers.checkthe_id(is_info['ComicID'], verified['chkit'])
+                except Exception as e:
+                    logger.warn('[SEARCH] Unable to record matched id for ComicID %s: %s' % (is_info.get('ComicID'), e))
                 # generate nzbname
                 nzbname = nzbname_create(
                     is_info['nzbprov'], info=verified_matches, title=verified['ComicTitle']
@@ -1537,7 +1615,62 @@ def verification(verified_matches, is_info):
     return is_info #foundc
 
 
+_searchlock_owner = None
+
+
+def _take_searchlock():
+    global _searchlock_owner
+    mylar.SEARCHLOCK = True
+    _searchlock_owner = threading.get_ident()
+
+
 def searchforissue(issueid=None, new=False, rsschecker=None, manual=False):
+    """Search for one issue (issueid) or everything Wanted.
+
+    Wraps the search so that an unexpected error can never leave mylar.SEARCHLOCK set (which
+    would stop every later search, and make the RSS check wait forever), and so that a request
+    for a specific issue that arrives while another search holds the lock is queued rather than
+    dropped."""
+    global _searchlock_owner
+    if mylar.SEARCHLOCK is True and issueid and not manual and rsschecker is None:
+        if _requeue_search(issueid):
+            return {'status': 'QUEUED'}
+    try:
+        return _searchforissue(issueid=issueid, new=new, rsschecker=rsschecker, manual=manual)
+    except Exception as e:
+        logger.error('[SEARCH] Search for %s failed unexpectedly: %s' % (issueid or ('RSS' if rsschecker else 'all Wanted issues'), e))
+        logger.error(traceback.format_exc())
+        return {'status': False}
+    finally:
+        if mylar.SEARCHLOCK is True and _searchlock_owner == threading.get_ident():
+            mylar.SEARCHLOCK = False
+        if _searchlock_owner == threading.get_ident():
+            _searchlock_owner = None
+
+
+def _row_value(row, *keys):
+    for key in keys:
+        try:
+            return row[key]
+        except (IndexError, KeyError, TypeError):
+            continue
+    return None
+
+
+def _requeue_search(issueid):
+    """Put a single-issue search back on the search queue to run once the current search ends."""
+    myDB = db.DBConnection()
+    row = myDB.selectone('SELECT ComicID FROM issues WHERE IssueID=?', [issueid]).fetchone()
+    if row is None:
+        row = myDB.selectone('SELECT ComicID FROM annuals WHERE IssueID=?', [issueid]).fetchone()
+    if row is None:
+        return False
+    logger.info('A search is currently in progress - queueing IssueID %s to be searched afterwards.' % issueid)
+    mylar.SEARCH_QUEUE.put({'issueid': issueid, 'comicid': row['ComicID']})
+    return True
+
+
+def _searchforissue(issueid=None, new=False, rsschecker=None, manual=False):
     if rsschecker == 'yes':
         while mylar.SEARCHLOCK is True:
            # logger.info(
@@ -1598,7 +1731,7 @@ def searchforissue(issueid=None, new=False, rsschecker=None, manual=False):
                     'Initiating RSS Search Scan at the scheduled interval of %s minutes'
                     % mylar.CONFIG.RSS_CHECKINTERVAL
                 )
-                mylar.SEARCHLOCK = True
+                _take_searchlock()
             else:
                 logger.info('Initiating check to add Wanted items to Search Queue....')
 
@@ -1928,7 +2061,7 @@ def searchforissue(issueid=None, new=False, rsschecker=None, manual=False):
                             '[TIER1] Adding: %s #%s [ComicID:%s / IssueiD: %s][ %s >= %s]'
                             % (comicname, result['Issue_Number'], result['ComicID'], result['IssueID'], DateAdded, mylar.SEARCH_TIER_DATE)
                         )
-                        mylar.SEARCH_QUEUE.put(
+                        mylar.SEARCH_QUEUE.put_bulk(
                             {
                                 'comicname': comicname,
                                 'seriesyear': SeriesYear,
@@ -2008,7 +2141,7 @@ def searchforissue(issueid=None, new=False, rsschecker=None, manual=False):
                         'seriesyear': SeriesYear,
                         'issueid': result['IssueID'],
                         'comicid': result['ComicID'],
-                        'smode': smode,
+                        'smode': result['mode'],
                         'booktype': booktype,
                     }
 
@@ -2017,6 +2150,10 @@ def searchforissue(issueid=None, new=False, rsschecker=None, manual=False):
                     # log it regardless..
                     logger.exception(tracebackline)
                     continue
+
+            if not rsschecker and hasattr(mylar.SEARCH_QUEUE, 'lane_sizes'):
+                requested, bulk = mylar.SEARCH_QUEUE.lane_sizes()
+                logger.info('[SEARCH-QUEUE] %s requested search(es) waiting, then %s Wanted issue(s) from the sweep' % (requested, bulk))
 
             if rsschecker:
                 provider_list = provider_order()
@@ -2068,7 +2205,7 @@ def searchforissue(issueid=None, new=False, rsschecker=None, manual=False):
                                         'site': x['site'],
                                         'length': x['length']}]
 
-                        logger.info('rss_results[x]: %s' % (x,))
+                        logger.fdebug('rss_results[x]: %s' % (x,))
                         try:
                             foundc = {}
                             foundc['status'] = False
@@ -2081,19 +2218,19 @@ def searchforissue(issueid=None, new=False, rsschecker=None, manual=False):
                             seriesyear = xr['SeriesYear']
                             comicid = xr['ComicID']
                             issueid = xr['IssueID']
-                            booktype = xr['booktype']
+                            booktype = numbered_booktype(xr['booktype'], comicid)
                             searchmode = xr['searchmode']
 
                             current_prov = last_run_check(check=True, provider=x['site'])
-                            logger.info('current_prov: %s' % (current_prov,))
+                            logger.fdebug('current_prov: %s' % (current_prov,))
                             if len(current_prov) > 0:
                                 nzbprov = list(current_prov.keys())[0]
                                 provider_stat = current_prov.get(list(current_prov.keys())[0])
                             else:
                                 nzbprov = x['site']
                             foundc['lastrun'] = provider_stat['lastrun']
-                            logger.info('nzbprov: %s' % nzbprov)
-                            logger.info('provider_stat: %s' % (provider_stat,))
+                            logger.fdebug('nzbprov: %s' % nzbprov)
+                            logger.fdebug('provider_stat: %s' % (provider_stat,))
 
                             newznab_info = None
                             torznab_info = None
@@ -2132,7 +2269,7 @@ def searchforissue(issueid=None, new=False, rsschecker=None, manual=False):
                             if any([booktype == 'TPB', booktype =='HC', booktype == 'GN']):
                                 chktpb = 1
 
-                            logger.info('provider_list: %s' % (provider_list,))
+                            logger.fdebug('provider_list: %s' % (provider_list,))
 
                             intIss = helpers.issue_number_parser(xr['Issue_Number']).asInt
 
@@ -2163,7 +2300,7 @@ def searchforissue(issueid=None, new=False, rsschecker=None, manual=False):
                                        'StoreDate': xr['StoreDate'],
                                        'IssueDate': xr['IssueDate'],
                                        'digitaldate': xr['DigitalDate'],
-                                       'booktype': xr['booktype'],
+                                       'booktype': booktype,
                                        'ignore_booktype': xr['ignore_booktype'],
                                        'SeriesYear': xr['SeriesYear'],
                                        'ComicVersion': xr['ComicVersion'],
@@ -2214,7 +2351,7 @@ def searchforissue(issueid=None, new=False, rsschecker=None, manual=False):
                             #        break
 
                             # might need to put.queue this...
-                            logger.info('looking for : %s %s (%s) [oneoff: %s][ignore_booktype: %s]' % (xr['ComicName'], xr['Issue_Number'], xr['StoreDate'], xr['OneOff'], xr['ignore_booktype']))
+                            logger.fdebug('looking for : %s %s (%s) [oneoff: %s][ignore_booktype: %s]' % (xr['ComicName'], xr['Issue_Number'], xr['StoreDate'], xr['OneOff'], xr['ignore_booktype']))
                             rs = {}
 
                             # if it's DDL - we need to parse out things
@@ -2244,7 +2381,7 @@ def searchforissue(issueid=None, new=False, rsschecker=None, manual=False):
 
                             sfs = search_filer.search_check()
                             verified_matches = sfs.checker(entries, is_info)
-                            logger.info('verified_matches_returned: %s' % (verified_matches,))
+                            logger.fdebug('verified_matches_returned: %s' % (verified_matches,))
                             if len(verified_matches) > 0:
                                 response = verification(verified_matches, is_info)
                                 logger.info('response: %s' % (response,))
@@ -2294,7 +2431,7 @@ def searchforissue(issueid=None, new=False, rsschecker=None, manual=False):
                     mylar.SEARCHLOCK = False
         else:
             try:
-                mylar.SEARCHLOCK = True
+                _take_searchlock()
                 result = myDB.selectone(
                     'SELECT * FROM issues where IssueID=?', [issueid]
                 ).fetchone()
@@ -2485,6 +2622,7 @@ def searchforissue(issueid=None, new=False, rsschecker=None, manual=False):
                     -1
                 ]
                 tracebackline = traceback.format_exc()
+                err_row = locals().get('result')
 
                 except_line = {
                     'exc_type': exc_type,
@@ -2496,13 +2634,14 @@ def searchforissue(issueid=None, new=False, rsschecker=None, manual=False):
                     'err': str(err),
                     'err_text': err_text,
                     'traceback': tracebackline,
-                    'comicname': result['ComicName'],
-                    'issuenumber': result['Issue_Number'],
+                    # story-arc rows use IssueNumber, and the error may happen before booktype is known
+                    'comicname': _row_value(err_row, 'ComicName'),
+                    'issuenumber': _row_value(err_row, 'Issue_Number', 'IssueNumber'),
                     #'seriesyear': SeriesYear,
-                    'issueid': result['IssueID'],
-                    'comicid': result['ComicID'],
-                    'smode': smode,
-                    'booktype': booktype,
+                    'issueid': _row_value(err_row, 'IssueID'),
+                    'comicid': _row_value(err_row, 'ComicID'),
+                    'smode': locals().get('smode'),
+                    'booktype': locals().get('booktype'),
                 }
 
                 helpers.log_that_exception(except_line)
@@ -2848,7 +2987,7 @@ def searcher(
         # if sab priority isn't selected, default to Normal (0)
         sabpriority = '0'
 
-    logger.info('[nzbprov:%s] provider_stat:%s' % (nzbprov,provider_stat,))
+    logger.fdebug('[nzbprov:%s] provider_stat:%s' % (nzbprov,provider_stat,))
 
     logger.fdebug('issues match!')
     if 'Public Torrents' in tmpprov and any([nzbprov == 'WWT', nzbprov == 'DEM']):
@@ -2946,8 +3085,8 @@ def searcher(
     ):
 
         # generate nzbid here.
-        logger.info('nzbprov: %s' % nzbprov)
-        logger.info('provider_stat: %s' % (provider_stat,))
+        logger.fdebug('nzbprov: %s' % nzbprov)
+        logger.fdebug('provider_stat: %s' % (provider_stat,))
         nzo_info = {}
         filen = None
         nzbhydra = False
@@ -3033,13 +3172,22 @@ def searcher(
                 )
 
         try:
-            r = requests.get(down_url, params=payload, verify=verify, headers=headers)
+            r = requests.get(down_url, params=payload, verify=verify, headers=headers, timeout=PROVIDER_TIMEOUT)
 
         except Exception as e:
             logger.warn('Error fetching data from %s: %s' % (tmpprov, e))
             return "sab-fail"
 
         logger.fdebug('Status code returned: %s' % r.status_code)
+        # public torrent / 32P results also pass through here (and go to the torrent client later)
+        nzb_problem = nzb_download_problem(r) if provider_stat['type'] != 'torrent' else None
+        if nzb_problem:
+            # an indexer error page (rate limit, bad id, ...) must not be handed to the downloader as an nzb
+            logger.warn('[%s] Unable to download nzb from %s: %s' % (tmpprov, link, nzb_problem))
+            blocked = provider_http_problem(r.status_code, r)
+            if blocked:
+                helpers.disable_provider(tmpprov, blocked)
+            return "sab-fail"
         try:
             nzo_info['filename'] = r.headers['x-dnzb-name']
             filen = r.headers['x-dnzb-name']
@@ -3072,8 +3220,8 @@ def searcher(
                 if filen.endswith('";'):
                     filen = re.sub(r'\"\;', '', filen).strip()
                 logger.fdebug('filename within nzb: %s' % filen)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.fdebug('Unable to determine filename from nzb response headers: %s' % e)
 
         if filen is None:
             if payload is None:
@@ -3097,8 +3245,8 @@ def searcher(
                 r'[\s\s+]', '', filen
             )  # make sure we remove the extra spaces.
             logger.fdebug('[FILENAME] filename (remove chars): %s' % filen)
-            filen = re.sub('.cbr', '', filen).strip()
-            filen = re.sub('.cbz', '', filen).strip()
+            filen = re.sub(r'\.cbr', '', filen, flags=re.I).strip()
+            filen = re.sub(r'\.cbz', '', filen, flags=re.I).strip()
             logger.fdebug('[FILENAME] nzbname : %s' % filen)
             # filen = re.sub('\s', '.', filen)
             logger.fdebug('[FILENAME] end nzbname: %s' % filen)
@@ -3152,10 +3300,7 @@ def searcher(
             nzbpath = os.path.join(mylar.CONFIG.CACHE_DIR, nzbname)
 
             with open(nzbpath, 'wb') as f:
-                for chunk in r.iter_content(chunk_size=1024):
-                    if chunk:  # filter out keep-alive new chunks
-                        f.write(chunk)
-                        f.flush()
+                f.write(r.content)
 
     # blackhole
     sent_to = None
@@ -3292,6 +3437,9 @@ def searcher(
     ):
         logger.fdebug('Using blackhole directory at : %s' % mylar.CONFIG.BLACKHOLE_DIR)
         if os.path.exists(mylar.CONFIG.BLACKHOLE_DIR):
+            # keep a copy, so the same download can be sent again if it fails (see retry_download)
+            if mylar.CONFIG.FAILED_DOWNLOAD_HANDLING:
+                retry_download.keep_sent_nzb(nzbpath, nzbname, nzbid)
             # copy the nzb from nzbpath to blackhole dir.
             try:
                 shutil.move(nzbpath, os.path.join(mylar.CONFIG.BLACKHOLE_DIR, nzbname))
@@ -4139,7 +4287,7 @@ def check_the_search_delay(manual=False):
     ):
         pause_the_search = 30  # in seconds
     elif str(mylar.CONFIG.SEARCH_DELAY).isdigit() and manual is False:
-        pause_the_search = int(mylar.CONFIG.SEARCH_DELAY) * 60
+        pause_the_search = max(int(mylar.CONFIG.SEARCH_DELAY), 30)  # in seconds
     else:
         logger.warn(
             'Check Search Delay - invalid numerical given.'
@@ -4179,13 +4327,14 @@ def search_the_matrix(scarios):
                 chktpb=scarios['chktpb'],
                 ignore_booktype=scarios['ignore_booktype'],
                 smode=scarios['smode'],
+                ddl_state=scarios.get('ddl_state'),
     )
 
 def gen_altnames(ComicName, AlternateSearch, filesafe, smode):
     unaltered_ComicName = None
     if filesafe:
         if filesafe != ComicName and smode != 'want_ann':
-            logger.info(
+            logger.fdebug(
                 '[SEARCH] Special Characters exist within Series Title. Enabling'
                 ' search-safe Name : %s' % filesafe
             )
@@ -4227,10 +4376,10 @@ def gen_altnames(ComicName, AlternateSearch, filesafe, smode):
     searchlist = []
     Altname = None
     ignore_previous = False
-    logger.info('AlternateSearch: %s' % AlternateSearch)
+    logger.fdebug('AlternateSearch: %s' % AlternateSearch)
     if AlternateSearch is not None and AlternateSearch != "None":
         altpriority = AlternateSearch.find('!!')
-        logger.info('altpriority: %s' % altpriority)
+        logger.fdebug('altpriority: %s' % altpriority)
         if altpriority != -1:
             altsplit = AlternateSearch.find('##', altpriority)
             logger.info('altsplit: %s' % altsplit)
@@ -4240,7 +4389,7 @@ def gen_altnames(ComicName, AlternateSearch, filesafe, smode):
                 Altname = AlternateSearch[altpriority+2:altsplit]
             logger.info('Altname: %s' % Altname)
             if helpers.filesafe(Altname).lower() == helpers.filesafe(ComicName).lower():
-                logger.info('Alternate search pattern is an exact match to previous query. Not recreating')
+                logger.fdebug('Alternate search pattern is an exact match to previous query. Not recreating')
                 ignore_previous = True
             else:
                 logger.info('Alternate Search Priority enabled. Using %s before %s during queries' % (Altname, ComicName))
@@ -4256,7 +4405,7 @@ def gen_altnames(ComicName, AlternateSearch, filesafe, smode):
         chkthealt = list(filter(None, re.split(r"[\!\!]+|[\#\#]+", AlternateSearch)))
         for AS_Alternate in chkthealt:
             if helpers.filesafe(AS_Alternate).lower() == helpers.filesafe(ComicName).lower():
-                logger.info('Alternate search pattern is an exact match to previous query. Not recreating')
+                logger.fdebug('Alternate search pattern is an exact match to previous query. Not recreating')
                 continue
             if Altname != AS_Alternate:
                 logger.info(
@@ -4266,7 +4415,7 @@ def gen_altnames(ComicName, AlternateSearch, filesafe, smode):
                 searchlist.append({'ComicName': AS_Alternate,
                                    'unaltered_ComicName': AS_Alternate})
 
-    logger.info('searchlist: %s' % (searchlist,))
+    logger.fdebug('searchlist: %s' % (searchlist,))
     return searchlist
 
 def searchforissue_checker(issueid, storedate, issuedate, digitaldate, info):

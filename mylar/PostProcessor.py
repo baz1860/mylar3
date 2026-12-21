@@ -19,16 +19,448 @@ import datetime
 import re
 import shlex
 import time
+import threading
+import traceback
 import logging
+from queue import Queue
 import json
 import subprocess
 import urllib.request, urllib.error, urllib.parse
 import sys
 import pathlib
+import random
 from xml.dom.minidom import parseString
 import mylar
 
-from mylar import logger, db, helpers, updater, notifiers, filechecker, weeklypull, getimage
+from mylar import logger, db, helpers, updater, notifiers, filechecker, weeklypull, getimage, coveronly
+
+
+# how long an API/DDL post-processing run waits for another one to finish before giving up
+PP_LOCK_WAIT = 60 * 60
+_apilock_guard = threading.Lock()
+
+
+def _acquire_apilock(wait=0):
+    """Atomically take mylar.APILOCK, optionally waiting up to `wait` seconds for it."""
+    deadline = time.time() + wait
+    while True:
+        with _apilock_guard:
+            if not mylar.APILOCK:
+                mylar.APILOCK = True
+                return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(2)
+
+
+
+def watch_digits(watch_values, watchmatch):
+    """The issue number (or volume number, for collected editions) a parsed file gives for a series.
+
+    None when the file has no number - for a one-shot that is fine: it can only be #1.
+    """
+    collected = any([watch_values['Type'] == 'TPB', watch_values['Type'] == 'HC', watch_values['Type'] == 'GN']) and watch_values['Total'] > 1
+    one_shot = watch_values['Type'] == 'One-Shot' and watch_values['Total'] == 1
+    if not (collected or one_shot):
+        return watchmatch['justthedigits']
+    if watchmatch['series_volume'] is not None:
+        return re.sub(r'[^0-9]', '', watchmatch['series_volume']).strip()
+    if watchmatch['justthedigits'] is None:
+        return None
+    return re.sub(r'[^0-9.\-\u00BC-\u00BE\u2150-\u215E\u221E]', '', watchmatch['justthedigits']).strip()
+
+
+def import_volume(fl):
+    """The volume of a parsed file as Import Results stores it ('v2'), or None."""
+    volume = fl.get('series_volume')
+    if volume is None or str(volume).strip() in ('', 'None'):
+        return None
+    volume = str(volume).strip()
+    return volume if volume.lower().startswith('v') else 'v' + volume
+
+
+def queue_untracked_for_import(untracked):
+    """Put files whose series isn't on the watchlist onto Import Results for review.
+
+    untracked is a list of (full path, parsed file) pairs. Nothing here asks ComicVine anything:
+    the rows are the same ones a library scan writes, so picking the volume (and the CV calls
+    that costs) happens only when the series is confirmed on the Import Results page.
+    Returns the number of files queued; a file already listed there is left as it is.
+    """
+    if not untracked:
+        return 0
+    myDB = db.DBConnection()
+    queued = 0
+    series = set()
+    for path, fl in untracked:
+        if not os.path.isfile(path):
+            continue
+        if myDB.selectone('SELECT impID FROM importresults WHERE ComicLocation=?', [path]).fetchone():
+            continue
+        dynamicname = filechecker.FileChecker().dynamic_replace(fl['series_name'])['mod_seriesname']
+        dynamicname = re.sub(r'[\|\s]', '', dynamicname.lower()).strip()
+        myDB.upsert('importresults',
+                    {'Status':        'Not Imported',
+                     'ComicName':     fl['series_name'],
+                     'DisplayName':   fl['series_name'],
+                     'DynamicName':   dynamicname,
+                     'ComicID':       None,
+                     'IssueID':       None,
+                     'Volume':        import_volume(fl),
+                     'IssueNumber':   fl.get('issue_number'),
+                     'ComicYear':     fl.get('issue_year'),
+                     'ComicFilename': os.path.basename(path),
+                     'ComicLocation': path,
+                     'ImportDate':    helpers.today(),
+                     'WatchMatch':    None},
+                    {'impID': str(random.randint(1000000, 99999999))})
+        queued += 1
+        series.add(fl['series_name'])
+    if queued:
+        logger.info('[POST-PROCESSING] %s file(s) from %s series not on the watchlist were added to Import Results for review: %s'
+                    % (queued, len(series), ', '.join(sorted(series))))
+    return queued
+
+
+def is_meta_cache_dir(path):
+    """True only for a metatagging work folder (tempfile.mkdtemp(prefix='mylar_', dir=CACHE_DIR)).
+
+    tidyup empties this folder, so it must never match a download folder that merely has
+    'mylar_' somewhere in its path."""
+    if not path or not mylar.CONFIG.CACHE_DIR or not os.path.isdir(path):
+        return False
+    path = os.path.realpath(path.rstrip('/\\'))
+    return (os.path.basename(path).startswith('mylar_')
+            and os.path.dirname(path) == os.path.realpath(mylar.CONFIG.CACHE_DIR))
+
+def download_key(name):
+    """A download name as Mylar stores it in nzblog.AltNZBName - eg. 'Deadpool Vol. 3 032 (2011) (Digital)'
+    -> 'DeadpoolVol.30322011Digital' (spaces and brackets dropped), lower-cased for comparing."""
+    return re.sub(r'[\s\(\)\[\]]', '', name or '').lower()
+
+
+def _snatched_download_matching(keys):
+    """The nzblog entry of a still-Snatched download whose name matches one of keys (see download_key),
+    skipping downloads already recorded as failed."""
+    keys = set(keys) - {''}
+    if not keys:
+        return None
+    myDB = db.DBConnection()
+    rows = myDB.select("SELECT n.IssueID, n.NZBName, n.AltNZBName, n.PROVIDER, n.ID, n.OneOff, s.ComicID FROM nzblog n"
+                       " JOIN snatched s ON s.IssueID = n.IssueID AND s.Provider = n.PROVIDER"
+                       " WHERE s.Status = 'Snatched' AND n.ID IS NOT NULL AND n.ID != ''"
+                       " AND NOT EXISTS (SELECT 1 FROM failed f WHERE f.ID = n.ID AND f.Provider = n.PROVIDER AND f.Status = 'Failed')")
+    for row in rows or []:
+        if download_key(row['AltNZBName']) in keys or download_key(row['NZBName']) in keys:
+            return row
+    return None
+
+
+def find_snatched_download(path, root=None):
+    """The nzblog entry of the still-Snatched download that the file at path (inside the folder root) came
+    from, matched on the names of the file and the folders it is in. None when nothing matches, or when
+    that download has already been marked as failed."""
+    rel = os.path.relpath(path, root) if root else os.path.basename(path)
+    parts = [p for p in rel.split(os.sep) if p not in ('', os.curdir, os.pardir)]
+    if not parts:
+        return None
+    names = [os.path.splitext(parts[-1])[0]] + parts[:-1]
+    return _snatched_download_matching(download_key(n) for n in names)
+
+
+def find_snatched_download_by_name(name):
+    """The nzblog entry of the still-Snatched download called name (eg. a download client's job name)."""
+    if not name:
+        return None
+    return _snatched_download_matching([download_key(name), download_key(os.path.splitext(name)[0])])
+
+
+def fail_snatched_download(row, reason):
+    """Mark a snatched download (an entry from find_snatched_download*) as failed, so that result is never
+    grabbed again, and - with automatic failed handling on - search for the issue again. Returns the IssueID."""
+    from mylar import Failed
+    issueid, comicid = row['IssueID'], row['ComicID']
+    logger.info('[FAILED-DOWNLOAD] %s - marking the %s download %s (IssueID %s) as failed.'
+                % (reason, row['PROVIDER'], row['NZBName'], issueid))
+    oneoffinfo = None
+    if row['OneOff']:
+        oneoffinfo = {'ComicName': row['NZBName'], 'IssueNumber': None}
+    Failed.FailedProcessor(nzb_name=row['NZBName'] or row['AltNZBName'] or '', id=row['ID'], issueid=issueid, comicid=comicid,
+                           prov=row['PROVIDER'], oneoffinfo=oneoffinfo).markFailed()
+
+    if mylar.CONFIG.FAILED_AUTO and not row['OneOff']:
+        myDB = db.DBConnection()
+        # An annual can be both its own series (issues) and an annual of its parent series (annuals) under the
+        # same IssueID. markFailed flags only one of the two, so reset both, or the other copy stays Snatched.
+        for table in ('issues', 'annuals'):
+            myDB.action("UPDATE %s SET Status='Wanted' WHERE IssueID=? AND Status IN ('Failed', 'Snatched')" % table,
+                        [issueid])
+        logger.info('[FAILED-DOWNLOAD] Searching for IssueID %s again, ignoring the failed result.' % issueid)
+        mylar.SEARCH_QUEUE.put({'issueid': issueid, 'comicid': comicid})
+    return issueid
+
+
+WRITE_QUIET_SECONDS = 10
+
+
+def wait_while_being_written(path, quiet=WRITE_QUIET_SECONDS):
+    """Wait until the file at path hasn't been modified for `quiet` seconds, in case it is still being written.
+    Only the modification time counts: renaming a file changes its ctime (on macOS among others), and
+    post-processing renames every DDL download to drop the [__issueid__] from its name - going by ctime made each
+    of those wait 10-20 seconds for nothing. Returns at once for a missing file or a time in the future."""
+    while True:
+        try:
+            age = time.time() - os.path.getmtime(path)
+        except OSError:
+            return
+        if age < 0 or age >= quiet:
+            return
+        time.sleep(quiet - age)
+
+
+DDL_ISSUEID = re.compile(r'\[__(\d+)__\]')
+
+
+def find_snatched_ddl_download(nzb_name, issueid=None):
+    """The nzblog entry of the still-Snatched DDL download a post-processing request came from. The IssueID is
+    the one passed in, or else the one Mylar puts in a DDL download's name (eg. 'Black Widow 01-03 (1999)[__528502__]').
+    None when there's no IssueID, nothing matches, or the download has already been marked as failed."""
+    if issueid is None or not str(issueid).isdigit():
+        m = DDL_ISSUEID.search(nzb_name or '')
+        if m is None:
+            return None
+        issueid = m.group(1)
+    myDB = db.DBConnection()
+    return myDB.selectone("SELECT n.IssueID, n.NZBName, n.AltNZBName, n.PROVIDER, n.ID, n.OneOff, s.ComicID FROM nzblog n"
+                          " JOIN snatched s ON s.IssueID = n.IssueID AND s.Provider = n.PROVIDER"
+                          " WHERE n.IssueID = ? AND n.PROVIDER LIKE 'DDL%' AND s.Status = 'Snatched'"
+                          " AND n.ID IS NOT NULL AND n.ID != ''"
+                          " AND NOT EXISTS (SELECT 1 FROM failed f WHERE f.ID = n.ID AND f.Provider = n.PROVIDER AND f.Status = 'Failed')",
+                          [str(issueid)]).fetchone()
+
+
+def reset_pack_issues(row):
+    """A pack is snatched for one issue but marks every issue it covers as Snatched, all at the same moment. When
+    the pack (row) is failed, put the other issues that are still Snatched from that grab back to Wanted - and,
+    with automatic failed handling on, search for them again. Returns their IssueIDs."""
+    myDB = db.DBConnection()
+    grabbed = myDB.selectone("SELECT DateAdded FROM snatched WHERE IssueID=? AND Provider=? AND Status='Snatched'",
+                             [row['IssueID'], row['PROVIDER']]).fetchone()
+    if grabbed is None or not grabbed['DateAdded']:
+        return []
+    others = myDB.select("SELECT IssueID FROM snatched WHERE ComicID=? AND Provider=? AND DateAdded=? AND Status='Snatched'"
+                         " AND IssueID != ?", [row['ComicID'], row['PROVIDER'], grabbed['DateAdded'], row['IssueID']])
+    reset = []
+    for other in others or []:
+        issueid = other['IssueID']
+        for table in ('issues', 'annuals'):
+            current = myDB.selectone("SELECT Status FROM %s WHERE IssueID=?" % table, [issueid]).fetchone()
+            if current is not None:
+                if current['Status'] == 'Snatched':
+                    myDB.action("UPDATE %s SET Status='Wanted' WHERE IssueID=?" % table, [issueid])
+                    reset.append(issueid)
+                break
+    if reset:
+        logger.info('[FAILED-DOWNLOAD] Set %s other issue(s) from the same pack back to Wanted: %s' % (len(reset), ', '.join(reset)))
+        if mylar.CONFIG.FAILED_AUTO:
+            for issueid in reset:
+                mylar.SEARCH_QUEUE.put({'issueid': issueid, 'comicid': row['ComicID']})
+    return reset
+
+
+def reset_unfiled_pack_issues(nzb_name, issueid=None):
+    """After a DDL download has been post-processed, any issue it was grabbed for that is still Snatched wasn't
+    in it (eg. a pack missing a few issues, or a pack of another volume). Those used to stay Snatched forever,
+    never searched again. Mark the download as failed (one failed entry per download, which stops it being
+    grabbed again for any issue) and put them back to Wanted (searched again with automatic failed handling on). Returns their IssueIDs."""
+    if issueid is None or not str(issueid).isdigit():
+        m = DDL_ISSUEID.search(nzb_name or '')
+        if m is None:
+            return []
+        issueid = m.group(1)
+    myDB = db.DBConnection()
+    grab = myDB.selectone("SELECT ID FROM ddl_info WHERE issueid=? ORDER BY updated_date DESC", [str(issueid)]).fetchone()
+    if grab is None:
+        return []
+    rows = myDB.select("SELECT IssueID, NZBName, AltNZBName, PROVIDER, ID, OneOff FROM nzblog"
+                       " WHERE ID=? AND PROVIDER LIKE 'DDL%'", [str(grab['ID'])])
+    reset = []
+    for r in rows or []:
+        issue = None
+        for table in ('issues', 'annuals'):
+            issue = myDB.selectone("SELECT ComicID, Status FROM %s WHERE IssueID=?" % table, [r['IssueID']]).fetchone()
+            if issue is not None:
+                break
+        if issue is None or issue['Status'] != 'Snatched':
+            continue
+        row = dict(r)
+        row['ComicID'] = issue['ComicID']
+        fail_snatched_download(row, '%s did not contain this issue' % nzb_name)
+        reset.append(r['IssueID'])
+    if reset:
+        logger.info('[POST-PROCESSING] %s did not contain %s of the issues it was grabbed for - set back to Wanted: %s'
+                    % (nzb_name, len(reset), ', '.join(reset)))
+    return reset
+
+
+def retry_or_fail_snatched_download(row, reason):
+    """The first time a snatched download fails, send the same download to a blackhole client again (see
+    retry_download.resend); after that - or when it can't be sent again - mark it as failed with
+    fail_snatched_download. Returns (IssueID, True if it was sent again)."""
+    from mylar import retry_download
+    try:
+        if retry_download.resend(row, reason):
+            return row['IssueID'], True
+    except Exception as e:
+        logger.warn('[RETRY-DOWNLOAD] Unable to retry %s, marking it as failed instead: %s' % (row['NZBName'], e))
+    issueid = fail_snatched_download(row, reason)
+    retry_download.discard_kept_nzb(row['ID'])
+    return issueid, False
+
+
+def failed_downloads_folder():
+    """Where corrupt files are moved out of the folder monitor folder to: '<check folder>-failed' beside it."""
+    return os.path.realpath(mylar.CONFIG.CHECK_FOLDER).rstrip(os.sep) + '-failed'
+
+
+def set_aside_corrupt_file(path):
+    """Move a corrupt file that's been dealt with out of the folder monitor folder - keeping its path below that
+    folder - so it isn't checked (and failed) again on the next scan, and a retried download of the same name
+    has a clear path. Folders that are left empty are removed. Returns the new path, or None if it wasn't moved
+    (eg. a file outside the folder monitor folder)."""
+    check_folder = getattr(mylar.CONFIG, 'CHECK_FOLDER', None)
+    if not check_folder or not os.path.isdir(check_folder):
+        return None
+    root = os.path.realpath(check_folder)
+    real = os.path.realpath(path)
+    if not real.startswith(root.rstrip(os.sep) + os.sep):
+        return None
+    dest = os.path.join(failed_downloads_folder(), os.path.relpath(real, root))
+    if os.path.exists(dest):
+        stem, ext = os.path.splitext(dest)
+        dest = '%s (%s)%s' % (stem, time.strftime('%Y%m%d-%H%M%S'), ext)
+    try:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.move(real, dest)
+    except (OSError, IOError) as e:
+        logger.warn('[FAILED-DOWNLOAD] Unable to move %s out of the folder monitor folder: %s' % (path, e))
+        return None
+    logger.info('[FAILED-DOWNLOAD] Moved %s to %s' % (os.path.basename(real), dest))
+    folder = os.path.dirname(real)
+    while folder != root and folder.startswith(root + os.sep):
+        try:
+            os.rmdir(folder)
+        except OSError:
+            break
+        folder = os.path.dirname(folder)
+    return dest
+
+
+class _ResultQueue(object):
+    """Wraps the caller's queue and records whether a result has been put on it."""
+
+    def __init__(self, queue):
+        self._queue = queue
+        self.result_sent = False
+
+    def put(self, item, *args, **kwargs):
+        self.result_sent = True
+        return self._queue.put(item, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._queue, name)
+
+def first_release_year(comicid):
+    """Year the series' earliest issue went on sale (None if unknown)."""
+    try:
+        row = db.DBConnection().selectone("SELECT MIN(ReleaseDate) FROM issues WHERE ComicID=? AND ReleaseDate IS NOT NULL"
+                                          " AND ReleaseDate != '' AND ReleaseDate NOT LIKE '0000%'", [comicid]).fetchone()
+        return int(row[0][:4]) if row and row[0] else None
+    except Exception:
+        return None
+
+
+def pull_entry_by_name(myDB, dynamic_name, comicid=None):
+    """Most recent weekly pull entry whose title matches the series (Comic, DynamicName, Issue, weeknumber, year).
+
+    Only entries not yet linked to a series (or linked to this one) count: an entry linked to another ComicID
+    belongs to a different volume with the same name - e.g. the current Uncanny X-Men #39 must not make the
+    1981-2011 volume look ongoing and reject its #501 as a wrong match."""
+    if not dynamic_name:
+        return None
+    try:
+        return myDB.selectone('SELECT Comic, DynamicName, Issue, weeknumber, year FROM weekly WHERE DynamicName = ? COLLATE NOCASE'
+                              " AND (ComicID IS NULL OR ComicID = '' OR ComicID = ?)"
+                              ' ORDER BY year DESC, CAST(weeknumber AS INTEGER) DESC', [dynamic_name, comicid]).fetchone()
+    except Exception:
+        return None
+
+
+def cover_year_matches(isc, file_year):
+    """Filenames usually carry the cover year, but the year checks compare against the on-sale date: an issue
+    cover-dated January 1982 that went on sale in October 1981 is named '(1982)'. A file whose year matches
+    the issue's cover date (IssueDate) is that issue."""
+    try:
+        return int(isc['IssueDate'][:4]) == int(file_year)
+    except (TypeError, ValueError, KeyError, IndexError):
+        return False
+
+
+DOWNLOAD_FOLDER_ID = re.compile(r' - (\d+)$')
+
+
+def refresh_could_find_issue(myDB, comicid, int_issue, file_year=None, annual=False):
+    """Whether refreshing a series from ComicVine could turn up the issue a file claims to be.
+
+    Only a newer issue than any we know of can appear on a refresh: a higher number than the series'
+    latest, and not from a year before its latest release. Anything else (eg. Adventures of Superman
+    #436 (1988) checked against the 2013 volume) would refresh the series on every folder check and
+    never find it."""
+    if int_issue is None:
+        return False
+    if annual:
+        row = myDB.selectone('SELECT MAX(Int_IssueNumber), MAX(IssueDate) FROM annuals WHERE ComicID=? AND NOT Deleted',
+                             [comicid]).fetchone()
+    else:
+        row = myDB.selectone('SELECT MAX(Int_IssueNumber), MAX(IssueDate) FROM issues WHERE ComicID=?', [comicid]).fetchone()
+    latest_int, latest_date = (row[0], row[1]) if row else (None, None)
+    if latest_int is None:
+        return True     # no issues loaded yet - a refresh is the only way to get them
+    try:
+        if int(int_issue) <= int(latest_int):
+            return False
+    except (TypeError, ValueError):
+        return False
+    latest_year = str(latest_date or '')[:4]
+    if file_year and latest_year.isdigit() and str(file_year)[:4].isdigit():
+        if int(str(file_year)[:4]) < int(latest_year):
+            return False
+    return True
+
+
+def issueid_from_download_folder(sub):
+    """JD2 / DDL downloads land in '<series> #<n> (<year>) - <ddl id>' - map that folder back to the IssueID it
+    was downloaded for, so the folder monitor knows which issue the file is even when its name is mislabelled."""
+    if not sub:
+        return None
+    folder = os.path.normpath(sub).split(os.sep)[0]
+    m = DOWNLOAD_FOLDER_ID.search(folder)
+    if not m:
+        return None
+    try:
+        myDB = db.DBConnection()
+        row = myDB.selectone('SELECT issueid, pack FROM ddl_info WHERE ID=?', [m.group(1)]).fetchone()
+        if row:
+            # a pack's row carries just one of its issues (and packs can be the wrong volume) - it says nothing about each file
+            if not row[0] or row[1] in (1, '1', True):
+                return None
+            return row[0]
+        # the queue row is gone once it's cleared - the snatch log keeps the download id -> issue link (a pack logs several)
+        logged = myDB.select("SELECT DISTINCT IssueID FROM nzblog WHERE ID=? AND PROVIDER LIKE 'DDL%'", [m.group(1)])
+        return logged[0][0] if len(logged) == 1 and logged[0][0] else None
+    except Exception:
+        return None
+
 
 class PostProcessor(object):
     """
@@ -59,15 +491,16 @@ class PostProcessor(object):
         else:
             self.module = '[POST-PROCESSING]'
 
-        if queue:
-            self.queue = queue
+        # results are always reported through this queue - wrapped so Process() can tell
+        # whether a result was produced and supply one if the run ended without it
+        self.queue = _ResultQueue(queue if queue else Queue())
 
-        if mylar.APILOCK is True:
-            return {'status':  'IN PROGRESS'}
-
+        self._owns_lock = False
         if apicall is True:
             self.apicall = True
-            mylar.APILOCK = True
+            # API / DDL runs are serialised through mylar.APILOCK - take it now if it is free,
+            # otherwise Process() waits for the current run to release it
+            self._owns_lock = _acquire_apilock()
         else:
             self.apicall = False
 
@@ -109,6 +542,55 @@ class PostProcessor(object):
         """
 #        logger.log(message, level)
         self.log += message + '\n'
+
+    def fail_unmatched_download(self):
+        """A DDL download whose files matched none of the issues it was grabbed for - usually a pack of a different
+        volume of the series. Say so (this used to end silently, leaving the files in the download folder and the
+        issues Snatched), and with failed download handling on, mark the download as failed so it isn't grabbed
+        again, put the other issues of a pack back to Wanted and - with automatic handling - search again.
+        The files are left where they are. Returns True if the download was marked failed."""
+        logger.warn('%s %s matched none of the issues it was downloaded for - its files are left in %s.'
+                    % (self.module, self.nzb_name, self.nzb_folder))
+        self._log('No issues matched - the files are left in %s' % self.nzb_folder)
+        if not mylar.CONFIG.FAILED_DOWNLOAD_HANDLING:
+            logger.info('%s Failed download handling is off - the issues stay Snatched.' % self.module)
+            return False
+        try:
+            row = find_snatched_ddl_download(self.nzb_name, self.issueid)
+            if row is None:
+                logger.fdebug('%s %s does not match a DDL download that is still marked as Snatched.' % (self.module, self.nzb_name))
+                return False
+            fail_snatched_download(row, '%s matched none of its issues' % self.nzb_name)
+            reset_pack_issues(row)
+        except Exception as e:
+            logger.warn('%s Unable to mark %s as failed: %s' % (self.module, self.nzb_name, e))
+            return False
+        return True
+
+    def fail_corrupt_download(self, path, reason=None):
+        """A file in the folder being scanned is corrupt (eg. a usenet download missing articles, that the
+        client still reported as complete). If it's a download Mylar snatched, the first time it fails the same
+        download is sent to a blackhole client again (see retry_download); otherwise it's marked as failed - so
+        that result is never grabbed again - and, with automatic failed handling on, the issue is searched for
+        again. Otherwise the issue would stay 'Snatched' forever. The corrupt file is moved out of the folder
+        monitor folder (see set_aside_corrupt_file) so it isn't checked again on every scan.
+        A file that is intact but isn't the issue (eg. only its cover - see coveronly) is handled the same way;
+        reason then says what is wrong with it, in place of 'is corrupt'.
+        Returns True if the download was retried or marked failed."""
+        if not mylar.CONFIG.FAILED_DOWNLOAD_HANDLING:
+            return False
+        try:
+            row = find_snatched_download(path, self.nzb_folder if self.nzb_folder and os.path.isdir(self.nzb_folder) else None)
+        except Exception as e:
+            logger.warn('[FAILED-DOWNLOAD] Unable to look up the download %s came from: %s' % (path, e))
+            return False
+        if row is None:
+            logger.fdebug('[FAILED-DOWNLOAD] %s does not match a download that is still marked as Snatched.' % path)
+            return False
+
+        retry_or_fail_snatched_download(row, '%s %s' % (os.path.basename(path), reason or 'is corrupt'))
+        set_aside_corrupt_file(path)
+        return True
 
     def _run_pre_scripts(self, nzb_name, nzb_folder, seriesmetadata, filename, file_path):
         """
@@ -231,13 +713,18 @@ class PostProcessor(object):
                 else:
                     dump_folder = mylar.CONFIG.DUPLICATE_DUMP
 
+                dump_path = os.path.join(dump_folder, file_to_move)
+                if os.path.exists(dump_path):
+                    # never overwrite an earlier duplicate that is still waiting for manual review
+                    base, ext = os.path.splitext(file_to_move)
+                    dump_path = os.path.join(dump_folder, '%s.%s%s' % (base, datetime.datetime.now().strftime('%Y%m%d%H%M%S'), ext))
                 try:
-                    shutil.move(path_to_move, os.path.join(dump_folder, file_to_move))
+                    shutil.move(path_to_move, dump_path)
                 except (OSError, IOError):
-                    logger.warn('[DUPLICATE-CLEANUP] Failed to move %s ... to ... %s' % (path_to_move, os.path.join(dump_folder, file_to_move)))
+                    logger.warn('[DUPLICATE-CLEANUP] Failed to move %s ... to ... %s' % (path_to_move, dump_path))
                     return False
 
-                logger.warn('[DUPLICATE-CLEANUP] Successfully moved %s ... to ... %s' % (path_to_move, os.path.join(dump_folder, file_to_move)))
+                logger.warn('[DUPLICATE-CLEANUP] Successfully moved %s ... to ... %s' % (path_to_move, dump_path))
                 return True
 
     def tidyup(self, odir=None, del_nzbdir=False, sub_path=None, cacheonly=False, filename=None):
@@ -299,8 +786,8 @@ class PostProcessor(object):
                                            logger.fdebug('%s Removed original folder location: %s' % (self.module, tmp_folder))
                                            self._log("Removed temporary directory : %s" % tmp_folder)
                                     else:
-                                        self._log('Failed to remove temporary directory: %s' % tmp_folder)
-                                        logger.error('%s %s not empty. Skipping removal of directory - this will either be caught in further post-processing or it will have to be manually deleted.' % (self.module, tmp_folder))
+                                        # other files still to do (eg. the rest of a pack) - removed after the last one
+                                        logger.fdebug('%s %s still holds other files - leaving it for now.' % (self.module, tmp_folder))
                         else:
                             self._log('Failed to remove temporary directory: ' + tmp_folder)
                             logger.error('%s %s not empty. Skipping removal of directory - this will either be caught in further post-processing or it will have to be manually deleted.' % (self.module, tmp_folder))
@@ -339,14 +826,15 @@ class PostProcessor(object):
                                            else:
                                                logger.fdebug('%s Removed original folder location: %s' % (self.module, tmp_folder))
                                                self._log("Removed temporary directory : " + tmp_folder)
+                                               self._remove_empty_parents(tmp_folder)
                                     else:
-                                        self._log('Failed to remove temporary directory: ' + tmp_folder)
-                                        logger.error('%s %s not empty. Skipping removal of directory - this will either be caught in further post-processing or it will have to be manually deleted.' % (self.module, tmp_folder))
+                                        # other files still to do (eg. the rest of a pack) - removed after the last one
+                                        logger.fdebug('%s %s still holds other files - leaving it for now.' % (self.module, tmp_folder))
                         else:
                             self._log('Failed to remove temporary directory: ' + tmp_folder)
                             logger.error('%s %s not empty. Skipping removal of directory - this will either be caught in further post-processing or it will have to be manually deleted.' % (self.module, tmp_folder))
 
-            if mylar.CONFIG.ENABLE_META and all([os.path.isdir(odir), 'mylar_' in odir]):
+            if mylar.CONFIG.ENABLE_META and odir is not None and is_meta_cache_dir(odir):
                 #Regardless of the copy/move operation, we need to delete the files from within the cache directory, then remove the cache directory itself for the given issue.
                 #sometimes during a meta, it retains the cbr as well after conversion depending on settings. Make sure to delete too thus the 'walk'.
                 for filename in os.listdir(odir):
@@ -368,7 +856,73 @@ class PostProcessor(object):
             self._log('Failed to remove temporary directory')
 
 
+    def _remove_empty_parents(self, folder):
+        """After a download's sub-folder is removed (a pack unpacks into eg. 'Alias (001 - 028)/... GetComics.INFO'),
+        remove the folders above it that are now empty, up to and including the download's own folder."""
+        top = os.path.normpath(self.nzb_folder)
+        # folders Mylar works in are never removed, empty or not
+        keep = set()
+        for loc in (mylar.CONFIG.CHECK_FOLDER, mylar.CONFIG.DDL_LOCATION, mylar.CONFIG.CACHE_DIR,
+                    mylar.CONFIG.DESTINATION_DIR):
+            if loc:
+                keep.add(os.path.normpath(str(loc)))
+                keep.add(os.path.normpath(os.path.join(str(loc), 'mega')))
+        parent = os.path.dirname(os.path.normpath(folder))
+        while (parent == top or parent.startswith(top + os.sep)) and os.path.isdir(parent):
+            if parent in keep or os.listdir(parent):
+                break
+            try:
+                os.rmdir(parent)
+            except OSError as e:
+                logger.fdebug('%s Unable to remove empty folder %s: %s' % (self.module, parent, e))
+                break
+            logger.fdebug('%s Removed empty folder: %s' % (self.module, parent))
+            if parent == top:
+                break
+            parent = os.path.dirname(parent)
+
+    def drop_meta_copy(self, odir):
+        """Remove the metatagging work folder (cache/mylar_*) after a failed move. Each one holds a full copy
+        of the comic, and nothing else ever cleans them up."""
+        if mylar.CONFIG.ENABLE_META and is_meta_cache_dir(odir):
+            self.tidyup(odir, True, cacheonly=True)
+
     def Process(self):
+        """Run post-processing. Whatever happens inside, the API lock taken for this run is
+        released and a result is placed on the queue, so neither the post-processing queue nor a
+        caller waiting on the queue can be left hanging."""
+        try:
+            if self.apicall and not self._owns_lock:
+                self._owns_lock = _acquire_apilock(wait=PP_LOCK_WAIT)
+                if not self._owns_lock:
+                    logger.warn('%s Another post-processing run has held the lock for over %s minutes - not starting %s.'
+                                % (self.module, PP_LOCK_WAIT // 60, self.nzb_name))
+                    self.valreturn.append({"self.log": self.log, "mode": 'stop'})
+                    return self.queue.put(self.valreturn)
+            result = self._process()
+            if self.ddl and mylar.CONFIG.FAILED_DOWNLOAD_HANDLING and self.failed_files == 0:
+                try:
+                    reset_unfiled_pack_issues(self.nzb_name, self.issueid)
+                except Exception as e:
+                    logger.warn('%s Unable to reset issues missing from %s: %s' % (self.module, self.nzb_name, e))
+            return result
+        except Exception as e:
+            logger.error('%s Post-processing of %s [%s] failed unexpectedly: %s' % (self.module, self.nzb_name, self.nzb_folder, e))
+            logger.error(traceback.format_exc())
+            self._log('Post-Processing failed unexpectedly: %s' % e)
+        finally:
+            self._release_apilock()
+            if not self.queue.result_sent:
+                self.valreturn.append({"self.log": self.log, "mode": 'stop'})
+                self.queue.put(self.valreturn)
+
+    def _release_apilock(self):
+        # only the run that took the lock may release it
+        if self._owns_lock:
+            mylar.APILOCK = False
+            self._owns_lock = False
+
+    def _process(self):
             module = self.module
             self._log('nzb name: %s' % self.nzb_name)
             self._log('nzb folder: %s' % self.nzb_folder)
@@ -438,7 +992,7 @@ class PostProcessor(object):
                     flc = filechecker.FileChecker(self.nzb_folder, justparse=True, pp_mode=True)
                     filelist = flc.listFiles()
                     if filelist['comiccount'] == 0: # is None:
-                        logger.warn('There were no files located - check the debugging logs if you think this is in error.')
+                        logger.fdebug('There were no files located - check the debugging logs if you think this is in error.')
                         self.valreturn.append({"self.log": self.log,
                                                "mode": 'stop'})
                         return self.queue.put(self.valreturn)
@@ -483,13 +1037,11 @@ class PostProcessor(object):
                 manual_arclist = []
                 oneoff_issuelist = []
                 manual_list = []
+                # A plain folder run (not one aimed at a series, issue or download) offers files of
+                # series nobody tracks to Import Results instead of just leaving them behind.
+                queue_untracked = all([self.nzb_name == 'Manual Run', self.comicid is None, self.issueid is None, self.ddl is False])
+                untracked = []
                 for fl in filelist['comiclist']:
-                    if all([fl['series_name'] is not None, fl['series_name'] != '']) and mylar.CONFIG.IGNORE_COVERS is True:
-                        cvchk = re.sub(r'[\s\s+\_\.]', '', fl['series_name']).lower()
-                        if any(['coveronly' in cvchk, 'coversonly' in cvchk]):
-                            logger.fdebug('Cover only detected. Ignoring result.')
-                            continue
-
                     if os.path.isfile(fl['comiclocation']):
                         full_filename = fl['comiclocation']
                     else:
@@ -503,7 +1055,17 @@ class PostProcessor(object):
                         condition_check = helpers.check_file_condition(full_filename)
                         if condition_check['status'] is False:
                             logger.warn(f"CRC Check: File {full_filename} failed condition check ({condition_check['quality']}).  Ignoring file.")
+                            self.fail_corrupt_download(full_filename)
                             continue
+                        # A cover-only release isn't the issue: fail it like a corrupt download, so another copy is
+                        # searched for, rather than filing it into the library. Process_next also compares it with
+                        # the series' other issues once it knows the series.
+                        if mylar.CONFIG.IGNORE_COVERS is True:
+                            cover_reason = coveronly.cover_only_reason(full_filename)
+                            if cover_reason:
+                                logger.warn('%s %s is not a whole issue - %s. Ignoring it.' % (module, full_filename, cover_reason))
+                                self.fail_corrupt_download(full_filename, reason='is cover-only (%s)' % cover_reason)
+                                continue
                     else:
                         logger.warn(f"Could not find file {full_filename}.  Skipping condition check.")
 
@@ -801,9 +1363,11 @@ class PostProcessor(object):
                                 #if not comicseries:
                                 #    logger.error('[%s][%s] No Series named %s - checking against Story Arcs (just in case). If I do not find anything, maybe you should be running Import?' % (module, fl['comicfilename'], fl['series_name']))
                                 #    continue
+                    if queue_untracked and not comicseries and fl['series_name']:
+                        untracked.append((full_filename, fl))
                     watchvals = []
                     for wv in comicseries:
-                        logger.info('Now checking: %s [%s]' % (wv['ComicName'], wv['ComicID']))
+                        logger.fdebug('Now checking: %s [%s]' % (wv['ComicName'], wv['ComicID']))
                         #do some extra checks in here to ignore these types:
                         # check for valid issue number - if not, don't even bother checking it
                         # TODO Not sure why this is here.  If it catches any exception, then it's going to cause problems further down.
@@ -839,7 +1403,7 @@ class PostProcessor(object):
                                     logger.fdebug('Series is 100%s complete, however status is not Wanted (or Snatched), but %s. Set to Wanted for this to post-process on the next run.' % ('%', dbcheck[0]))
                                     continue
                             else:
-                                logger.warn('%s [%s] is either Paused or in an Ended status with 100%s completion. Ignoring for match.' % (wv['ComicName'], wv['ComicYear'], '%'))
+                                logger.fdebug('%s [%s] is either Paused or in an Ended status with 100%s completion. Ignoring for match.' % (wv['ComicName'], wv['ComicYear'], '%'))
                                 continue
                         wv_comicname = wv['ComicName']
                         wv_dynamicname = wv['DynamicComicName']
@@ -980,13 +1544,7 @@ class PostProcessor(object):
                             continue
                         else:
                             try:
-                                if (any([cs['WatchValues']['Type'] == 'TPB', cs['WatchValues']['Type'] == 'HC', cs['WatchValues']['Type'] == 'GN']) and cs['WatchValues']['Total'] > 1) or all([cs['WatchValues']['Type'] == 'One-Shot', cs['WatchValues']['Total'] == 1]):
-                                    if watchmatch['series_volume'] is not None:
-                                        just_the_digits = re.sub(r'[^0-9]', '', watchmatch['series_volume']).strip()
-                                    else:
-                                        just_the_digits = re.sub(r'[^0-9.\-\u00BC-\u00BE\u2150-\u215E\u221E]', '', watchmatch['justthedigits']).strip()
-                                else:
-                                    just_the_digits = watchmatch['justthedigits']
+                                just_the_digits = watch_digits(cs['WatchValues'], watchmatch)
                             except Exception as e:
                                 logger.warn('[Exception: %s] Unable to properly match up/retrieve issue number (or volume) for this [CS: %s] [WATCHMATCH: %s]' % (e, cs, watchmatch))
                                 nm+=1
@@ -997,14 +1555,16 @@ class PostProcessor(object):
                                 temploc = re.sub(r'[\#\']', '', temploc)
                                 #logger.fdebug('temploc: %s' % temploc)
                             else:
-                                if any([cs['WatchValues']['Type'] == 'TPB', cs['WatchValues']['Type'] == 'GN', cs['WatchValues']['Type'] == 'HC', cs['WatchValues']['Type'] == 'One-Shot']):
+                                # a series with a single issue (eg. a one-shot ComicVine lists as a regular 'Print' series)
+                                # is often released without an issue number - it can only be #1.
+                                if any([cs['WatchValues']['Type'] == 'TPB', cs['WatchValues']['Type'] == 'GN', cs['WatchValues']['Type'] == 'HC', cs['WatchValues']['Type'] == 'One-Shot', cs['WatchValues']['Total'] == 1]):
                                    temploc = '1'
                                 else:
                                    temploc = None
                             datematch = "False"
 
                             if temploc is None and all([cs['WatchValues']['Type'] != 'TPB', cs['WatchValues']['Type'] != 'GN', cs['WatchValues']['Type'] != 'HC', cs['WatchValues']['Type'] != 'One-Shot']):
-                                logger.info('this should have an issue number to match to this particular series: %s' % cs['ComicID'])
+                                logger.fdebug('this should have an issue number to match to this particular series: %s' % cs['ComicID'])
                                 continue
 
                             if temploc is not None and (any(['annual' in temploc.lower(), 'special' in temploc.lower()]) and mylar.CONFIG.ANNUALS_ON is True):
@@ -1036,7 +1596,11 @@ class PostProcessor(object):
                             if not issuechk:
                                 try:
                                     logger.fdebug('%s No corresponding issue #%s found for %s' % (module, temploc, cs['ComicID']))
-                                except:
+                                except Exception:
+                                    continue
+                                if not refresh_could_find_issue(myDB, cs['ComicID'], fcdigit, watchmatch.get('issue_year'), annchk == 'yes'):
+                                    logger.fdebug('%s Issue #%s can\'t be a new issue of %s [%s] - not refreshing the series.'
+                                                  % (module, temploc, cs['ComicName'], cs['ComicID']))
                                     continue
                                 #check the last refresh date of the series, and if > than an hr try again:
                                 c_date = cs['LastUpdated']
@@ -1054,7 +1618,7 @@ class PostProcessor(object):
                                 try:
                                     updater.dbUpdate([cs['ComicID']])
                                     logger.fdebug('%s Succssfully refreshed series - now re-querying against new data for issue #%s.' % (module, temploc))
-                                except:
+                                except Exception:
                                     logger.error('%s %s failed to update comic.' % (module, cs['ComicName']))
                                     continue
 
@@ -1083,7 +1647,7 @@ class PostProcessor(object):
                                         else:
                                             monthval = isc['ReleaseDate']
                                             watch_issueyear = isc['ReleaseDate'][:4]
-                                    except:
+                                    except Exception:
                                         monthval = isc['ReleaseDate']
                                         watch_issueyear = isc['ReleaseDate'][:4]
 
@@ -1095,7 +1659,7 @@ class PostProcessor(object):
                                         else:
                                             monthval = isc['IssueDate']
                                             watch_issueyear = isc['IssueDate'][:4]
-                                    except:
+                                    except Exception:
                                         monthval = isc['IssueDate']
                                         watch_issueyear = isc['IssueDate'][:4]
 
@@ -1141,11 +1705,20 @@ class PostProcessor(object):
                                                 logger.fdebug('%s[ISSUE-VERIFY][.:FAIL:.] Issue is before the modified issue year of %s' % (module, issyr))
                                                 datematch = "False"
 
+                                    if datematch == "False" and cover_year_matches(isc, watchmatch['issue_year']):
+                                        logger.fdebug('%s[ISSUE-VERIFY] Cover date %s matches the year %s found in the filename.' % (module, isc['IssueDate'], watchmatch['issue_year']))
+                                        datematch = "True"
+
                                 else:
                                     if fcdigit is None:
                                         logger.info('%s[ISSUE-VERIFY] Found matching issue for ComicID: %s / IssueID: %s' % (module, cs['ComicID'], isc['IssueID']))
                                     else:
-                                        logger.info('%s[ISSUE-VERIFY] Found matching issue # %s for ComicID: %s / IssueID: %s' % (module, fcdigit, cs['ComicID'], isc['IssueID']))
+                                        logger.fdebug('%s[ISSUE-VERIFY] Found matching issue # %s for ComicID: %s / IssueID: %s' % (module, fcdigit, cs['ComicID'], isc['IssueID']))
+
+                                known_issueid = self.issueid if self.issueid is not None else issueid_from_download_folder(watchmatch.get('sub'))
+                                direct_issue_match = known_issueid is not None and str(known_issueid) == str(isc['IssueID'])
+                                if datematch != "True" and direct_issue_match:
+                                    datematch = "True"
 
                                 if datematch == "True":
                                     #need to reset this to False here so that the True doesn't carry down and avoid the year checks due to the True
@@ -1174,11 +1747,15 @@ class PostProcessor(object):
                                         for x in alt_list:
                                             if x['AS_DyComicName'] == cs['DynamicName']:
                                                 alts = x['AS_Alt']
-                                        alt_listing = [True if x.lower() == dynamic_seriesname else False for x in alts]
+                                        # alternate names keep their '|' separators/spaces - normalise them the same way as dynamic_seriesname
+                                        alt_listing = [re.sub(r'[\|\s]', '', x.lower()).strip() == dynamic_seriesname for x in alts]
 
-                                        if any([cs['DynamicName'] == dynamic_seriesname, alt_listing]) and all([cs['WatchValues']['Type'] != 'TPB', cs['WatchValues']['Type'] != 'GN', cs['WatchValues']['Type'] != 'HC', cs['WatchValues']['Type'] != 'One-Shot']):
+                                        if any([cs['DynamicName'] == dynamic_seriesname, any(alt_listing)]) and all([cs['WatchValues']['Type'] != 'TPB', cs['WatchValues']['Type'] != 'GN', cs['WatchValues']['Type'] != 'HC', cs['WatchValues']['Type'] != 'One-Shot']):
                                             logger.fdebug('name match exact : %s - %s' % (cs['DynamicName'], dynamic_seriesname))
                                             test = myDB.selectone('SELECT Comic, DynamicName, Issue, weeknumber, year FROM weekly WHERE ComicID = ? ORDER BY year DESC, CAST(weeknumber AS INTEGER) DESC', [cs['ComicID']]).fetchone()
+                                            if not test:
+                                                # pull entries built before the series was added to the watchlist aren't linked to its ComicID
+                                                test = pull_entry_by_name(myDB, cs['DynamicName'], cs['ComicID'])
                                             if test:
                                                 logger.fdebug('test matched to ComicID: %s' % (cs['ComicID']))
                                                 week_comic = test[0]
@@ -1192,29 +1769,30 @@ class PostProcessor(object):
                                                 logger.fdebug('week_dynamicname: %s / dynamic_seriesname: %s' % (week_dynamicname,dynamic_seriesname))
                                                 logger.fdebug('week_intissue: %s / fcdigit: %s' % (week_intissue, fcdigit))
                                                 logger.fdebug('last issue for series listed as #%s in week %s, %s' % (week_issue, test[3], test[4]))
-                                                if any([week_dynamicname == dynamic_seriesname, alt_listing]):
-                                                    if any(['Present' in cs['ComicPublished'], watch_values['ForceContinuing'] is True]):
-                                                        if week_intissue == fcdigit:
-                                                            logger.fdebug('Matched exactly on Series Title, IssueNumber, present on the pull.')
-                                                            second_check = True
-                                                        else:
-                                                            logger.fdebug('Matched to Series Title - but Issue Number is not on pull and series is ongoing. Bypassing this check to let the dates verify.')
-                                                            second_check = True
+                                                # the pull entry was looked up by ComicID, so it is this series even when the pull lists it under a
+                                                # different title (eg. a subtitle) - a title mismatch here must not reject the file.
+                                                if week_dynamicname != dynamic_seriesname and not any(alt_listing):
+                                                    logger.fdebug('Pull-list title %s differs from filename title %s, but the pull entry is linked to ComicID %s - treating it as the same series.' % (week_dynamicname, dynamic_seriesname, cs['ComicID']))
+                                                if any(['Present' in cs['ComicPublished'], watch_values['ForceContinuing'] is True]):
+                                                    if week_intissue == fcdigit:
+                                                        logger.fdebug('Matched exactly on Series Title, IssueNumber, present on the pull.')
+                                                        second_check = True
                                                     else:
-                                                        # only worry about the last 2 weeks of the pull (basically where the data might be available due to CV being late / not updatin$
-                                                        tmp_weeknumber = int(test[3])
-                                                        tmp_weekyear = int(test[4])
-                                                        #logger.info('tmp_weeknumber: %s / tmp_weekyear: %s' % (tmp_weeknumber, tmp_weekyear))
-                                                        #logger.info('mylar.currentyear: %s / mylar.current_weeknumber: %s' % (mylar.CURRENT_YEAR, mylar.CURRENT_WEEKNUMBER))
-                                                        # will have to modify the line below to acocmodate when the current year changes and the weeknumber flips back to 0/1.
-                                                        # migth need to extend +2 to +4 so that it covers the entire month
-                                                        if (tmp_weekyear == int(mylar.CURRENT_YEAR)) and tmp_weeknumber + 2 >= int(mylar.CURRENT_WEEKNUMBER):
-                                                            logger.fdebug('%s %s should have current weekly data if this was an ongoing publication.' % (watchmatch['series_name'], watchmatch['justthedigits']))
-                                                            second_check = False
-                                                        else:
-                                                            second_check = True
+                                                        logger.fdebug('Matched to Series Title - but Issue Number is not on pull and series is ongoing. Bypassing this check to let the dates verify.')
+                                                        second_check = True
                                                 else:
-                                                    logger.fdebug('%s %s in filename don\'t match up to what\'s in the dB %s %s [%s]' % (watchmatch['series_name'], watchmatch['justthedigits'], week_comic, week_issue, cs['ComicID']))
+                                                    # only worry about the last 2 weeks of the pull (basically where the data might be available due to CV being late / not updatin$
+                                                    tmp_weeknumber = int(test[3])
+                                                    tmp_weekyear = int(test[4])
+                                                    #logger.info('tmp_weeknumber: %s / tmp_weekyear: %s' % (tmp_weeknumber, tmp_weekyear))
+                                                    #logger.info('mylar.currentyear: %s / mylar.current_weeknumber: %s' % (mylar.CURRENT_YEAR, mylar.CURRENT_WEEKNUMBER))
+                                                    # will have to modify the line below to acocmodate when the current year changes and the weeknumber flips back to 0/1.
+                                                    # migth need to extend +2 to +4 so that it covers the entire month
+                                                    if (tmp_weekyear == int(mylar.CURRENT_YEAR)) and tmp_weeknumber + 2 >= int(mylar.CURRENT_WEEKNUMBER):
+                                                        logger.fdebug('%s %s should have current weekly data if this was an ongoing publication.' % (watchmatch['series_name'], watchmatch['justthedigits']))
+                                                        second_check = False
+                                                    else:
+                                                        second_check = True
                                             else:
                                                 if any(['Present' not in cs['ComicPublished'], watch_values['ForceContinuing'] is True, helpers.now()[:4] not in cs['ComicPublished']]):
                                                     logger.fdebug('%s %s is not part of an ongoing publication. Bypassing this check and letting the dates verify below' % (watchmatch['series_name'],watchmatch['justthedigits']))
@@ -1222,24 +1800,20 @@ class PostProcessor(object):
                                                 else:
                                                     # if the name matches, but the data isn't present on the pull from a previous week (due to being a new install)
                                                     # it won't be able to post-process. Get current issue date, resolve to week and see if week is present in pull.
-                                                    ischk = isc['ReleaseDate']
-                                                    if ischk:
-                                                        rls_the_date = datetime.datetime.strptime(isc['ReleaseDate'], '%Y-%m-%d')
-                                                        rls_weeknumber = rls_the_date.isocalendar()[1]
-                                                        rls_weekyear = rls_the_date.isocalendar()[0]
-                                                        popit = myDB.select("SELECT * FROM sqlite_master WHERE name='weekly' and type='table'")
-                                                        if popit:
-                                                            w_results = myDB.select("SELECT * from weekly WHERE weeknumber=? AND year=?", [rls_weeknumber,rls_weekyear])
-                                                            if len(w_results) == 0:
-                                                                # if the week doesn't exist, let it pass... (or we can possibly force recreate?)
-                                                                second_check = True
+                                                    # The pull list doesn't list this series at all (by ComicID or by name) - a new series, or a
+                                                    # week whose pull data is incomplete. Missing pull data says nothing against the file, so
+                                                    # leave it to the year/volume checks below rather than rejecting it as a wrong match.
+                                                    logger.fdebug('%s %s is not on the pull list - nothing there contradicts it. Letting the dates verify below.'
+                                                                  % (watchmatch['series_name'], watchmatch['justthedigits']))
+                                                    second_check = True
                                         else:
                                             pass
                                             #logger.info('name in dB (%s) does not match name in file (%s)' % (cs['ComicName'], watchmatch['series_name']))
                                     else:
                                         logger.fdebug('not a match')
 
-                                    if all([second_check is False, cs['WatchValues']['Type'] != 'TPB', cs['WatchValues']['Type'] != 'GN', cs['WatchValues']['Type'] != 'HC', cs['WatchValues']['Type'] != 'One-Shot']):
+                                    # a run that was handed the IssueID (API / completed-download handling) already knows which issue this is
+                                    if all([second_check is False, direct_issue_match is False, cs['WatchValues']['Type'] != 'TPB', cs['WatchValues']['Type'] != 'GN', cs['WatchValues']['Type'] != 'HC', cs['WatchValues']['Type'] != 'One-Shot']):
                                         logger.fdebug('%s %s in filename don\'t match up to what\'s in the dB for %s [%s]. This is a wrong match. Continuing...' % (watchmatch['series_name'], watchmatch['justthedigits'], cs['ComicName'], cs['ComicID']))
                                         continue
 
@@ -1250,7 +1824,10 @@ class PostProcessor(object):
                                     if all([watchmatch['series_volume'] != 'None', watchmatch['series_volume'] is not None]):
                                         tmp_watchmatch_vol = re.sub("[^0-9]","", watchmatch['series_volume']).strip()
                                         if len(tmp_watchmatch_vol) == 4:
-                                            if int(tmp_watchmatch_vol) == int(watch_values['SeriesYear']):
+                                            # '(2025-)' / '[2025]' labels give the year the series started coming out, while the
+                                            # series year is ComicVine's cover year - a Nov/Dec debut has a cover date in the next year.
+                                            if int(tmp_watchmatch_vol) == int(watch_values['SeriesYear']) or \
+                                                    int(tmp_watchmatch_vol) == first_release_year(cs['ComicID']):
                                                 logger.fdebug('%s[ISSUE-VERIFY][SeriesYear-Volume MATCH] Series Year of %s matched to volume/year label of %s' % (module, watch_values['SeriesYear'], tmp_watchmatch_vol))
                                                 if len(watchvals) == 1:
                                                     logger.fdebug('%s[ISSUE-VERIFY][Lone Volume MATCH] Series Volume Year of %s indicates only volume for this series on your watchlist.' % (module, watch_values['SeriesYear']))
@@ -1293,8 +1870,22 @@ class PostProcessor(object):
                                                 else:
                                                     logger.fdebug('%s[ISSUE-VERIFY][Issue Year MATCH] Modified Issue Year of %s is a match to the year found in the filename of : %s' % (module, issyr, watchmatch['issue_year']))
                                                     datematch = 'True'
+                                            if datematch == 'False' and cover_year_matches(isc, watchmatch['issue_year']):
+                                                logger.fdebug('%s[ISSUE-VERIFY][Cover Year MATCH] Cover date %s is a match to the year found in the filename of : %s' % (module, isc['IssueDate'], watchmatch['issue_year']))
+                                                datematch = 'True'
                                     elif datematch == 'False' and watchmatch['issue_year'] is None and lonevol is True:
                                         logger.fdebug('%s[LONE-VOLUME/NO YEAR][MATCH] Only Volume on watchlist matches, no year present in filename. Assuming match based on volume and title.' % module)
+                                        datematch = 'True'
+
+                                    # an explicit 'v4'-style label that disagrees is real evidence of another volume - only a year
+                                    # label (or none) is overridden by the IssueID.
+                                    labelled_volume = re.sub('[^0-9]', '', str(watchmatch['series_volume'] or ''))
+                                    conflicting_label = 0 < len(labelled_volume) < 4 and labelled_volume != str(tmp_watchlist_vol)
+                                    if datematch == 'False' and direct_issue_match and not conflicting_label:
+                                        # a download handed its IssueID (JD2 / DDL / API) is already known to be this issue - a release
+                                        # group labelling it with the series start year (or a wrong year) shouldn't stop it being imported.
+                                        logger.info('%s[ISSUE-VERIFY] Filename year/volume (%s / %s) disagrees with %s #%s, but this download was made for IssueID %s - accepting it.'
+                                                    % (module, watchmatch['issue_year'], watchmatch['series_volume'], cs['ComicName'], isc['Issue_Number'], isc['IssueID']))
                                         datematch = 'True'
 
                                     if datematch == 'True':
@@ -1515,7 +2106,7 @@ class PostProcessor(object):
                                     if issuechk is None:
                                         try:
                                             logger.fdebug('%s No corresponding issue # found for %s' % (module, v[i]['WatchValues']['ComicID']))
-                                        except:
+                                        except Exception:
                                             continue
                                     else:
                                         for isc in issuechk:
@@ -1529,7 +2120,7 @@ class PostProcessor(object):
                                                     else:
                                                         monthval = isc['ReleaseDate']
                                                         arc_issueyear = isc['ReleaseDate'][:4]
-                                                except:
+                                                except Exception:
                                                     monthval = isc['ReleaseDate']
                                                     arc_issueyear = isc['ReleaseDate'][:4]
 
@@ -1541,7 +2132,7 @@ class PostProcessor(object):
                                                     else:
                                                         monthval = isc['IssueDate']
                                                         arc_issueyear = isc['IssueDate'][:4]
-                                                except:
+                                                except Exception:
                                                     monthval = isc['IssueDate']
                                                     arc_issueyear = isc['IssueDate'][:4]
 
@@ -1603,7 +2194,7 @@ class PostProcessor(object):
                                                 if fcdigit is None:
                                                     logger.info('%s Found matching issue for ComicID: %s / IssueID: %s' % (module, v[i]['WatchValues']['ComicID'], isc['IssueID']))
                                                 else:
-                                                    logger.info('%s Found matching issue # %s for ComicID: %s / IssueID: %s' % (module, fcdigit, v[i]['WatchValues']['ComicID'], isc['IssueID']))
+                                                    logger.fdebug('%s Found matching issue # %s for ComicID: %s / IssueID: %s' % (module, fcdigit, v[i]['WatchValues']['ComicID'], isc['IssueID']))
 
                                             #logger.fdebug('datematch: %s' % datematch)
                                             #logger.fdebug('temploc: %s' % helpers.issuedigits(temploc))
@@ -1871,6 +2462,15 @@ class PostProcessor(object):
                                     self.matched = True
                                     break
 
+                if untracked:
+                    # a file can still have matched a story arc or a one-off on the pull list
+                    # (by file name: a matched entry's path can leave out the sub-folder)
+                    claimed = set(os.path.basename(x['ComicLocation']) for x in manual_list + manual_arclist + oneoff_issuelist)
+                    try:
+                        queue_untracked_for_import([u for u in untracked if os.path.basename(u[0]) not in claimed])
+                    except Exception as e:
+                        logger.warn('%s Unable to add untracked series to Import Results: %s' % (module, e))
+
                 if filelist['comiccount'] > 0:
                     logger.fdebug('%s There are %s files found that match on your watchlist, %s files are considered one-off\'s, and %s files do not match anything' % (module, len(manual_list), len(oneoff_issuelist), int(filelist['comiccount']) - len(manual_list)))
 
@@ -1923,7 +2523,7 @@ class PostProcessor(object):
                                         from . import cmtagmylar
                                         metaresponse = cmtagmylar.run(self.nzb_folder, issueid=issueid, comversion=vol_label, filename=ofilename, readingorder=readingorder, agerating=None)
                                     except ImportError:
-                                        logger.warn('%s comictaggerlib not found on system. Ensure the ENTIRE lib directory is located within mylar/lib/comictaggerlib/' % module)
+                                        logger.warn('%s metatagging could not be loaded. Check ComicTagger is installed (pip install -r requirements.txt).' % module)
                                         metaresponse = "fail"
 
                                     if metaresponse == "fail":
@@ -1954,10 +2554,9 @@ class PostProcessor(object):
 
                             checkdirectory = filechecker.validateAndCreateDirectory(grdst, True, module=module)
                             if not checkdirectory:
-                                logger.warn('%s Error trying to validate/create directory. Aborting this process at this time.' % module)
-                                self.valreturn.append({"self.log": self.log,
-                                                       "mode": 'stop'})
-                                return self.queue.put(self.valreturn)
+                                logger.warn('%s Error trying to validate/create story-arc directory %s - skipping this item.' % (module, grdst))
+                                self.failed_files += 1
+                                continue
 
                             #send to renamer here if valid.
                             if mylar.CONFIG.RENAME_FILES:
@@ -2001,8 +2600,9 @@ class PostProcessor(object):
                                 if not fileoperation:
                                     raise OSError
                             except Exception as e:
-                                logger.error('%s [ONE-OFF MODE] Failed to %s %s: %s' % (module, mylar.CONFIG.ARC_FILEOPS, grab_src, e))
-                                return
+                                logger.error('%s [ONE-OFF MODE] Failed to %s %s: %s - skipping this item.' % (module, mylar.CONFIG.ARC_FILEOPS, grab_src, e))
+                                self.failed_files += 1
+                                continue
 
                             #tidyup old path
                             if any([mylar.CONFIG.FILE_OPTS == 'move', mylar.CONFIG.FILE_OPTS == 'copy']):
@@ -2044,7 +2644,7 @@ class PostProcessor(object):
 
                         try:
                             self.sendnotify(ml['ComicName'], issueyear=ml['IssueYear'], issuenumOG=ml['IssueNumber'], annchk=annchk, module=module, imageFile=imageFile, issueid=issueid)
-                        except:
+                        except Exception:
                             pass
 
             if (all([self.nzb_name != 'Manual Run', self.apicall is False]) or (self.oneoffinlist is True or all([self.issuearcid is not None, self.issueid is None]))) and not self.nzb_name.startswith('0-Day'): # and all([self.issueid is None, self.comicid is None, self.apicall is False]):
@@ -2223,8 +2823,9 @@ class PostProcessor(object):
                 if len(manual_list) == 0 and len(manual_arclist) == 0:
                     if self.nzb_name == 'Manual Run':
                         logger.info('%s No matches for Manual Run ... exiting.' % module)
-                    if mylar.APILOCK is True:
-                        mylar.APILOCK = False
+                    elif self.ddl is True:
+                        self.fail_unmatched_download()
+                    self._release_apilock()
                     self.valreturn.append({"self.log": self.log,
                                            "mode": 'stop'})
                     return self.queue.put(self.valreturn)
@@ -2259,18 +2860,7 @@ class PostProcessor(object):
                     issuenumOG = ml['IssueNumber']
                     dspcname = ml['ComicName']
                     dspcyear = ml['SeriesYear']
-                    #check to see if file is still being written to.
-                    waiting = True
-                    while waiting is True:
-                        try:
-                            ctime = max(os.path.getctime(ml['ComicLocation']), os.path.getmtime(ml['ComicLocation']))
-                            if time.time() > ctime > time.time() - 10:
-                                time.sleep(max(time.time() - ctime, 0))
-                            else:
-                                break
-                        except:
-                            #file is no longer present in location / can't be accessed.
-                            break
+                    wait_while_being_written(ml['ComicLocation'])
 
                     dupthis = helpers.duplicate_filecheck(ml['ComicLocation'], ComicID=comicid, IssueID=issueid)
                     if dupthis['action'] == 'dupe_src' or dupthis['action'] == 'dupe_file':
@@ -2351,8 +2941,7 @@ class PostProcessor(object):
 
                 mylar.GLOBAL_MESSAGES = d_line
 
-                if mylar.APILOCK is True:
-                    mylar.APILOCK = False
+                self._release_apilock()
                 self.valreturn.append({"self.log": self.log,
                                        "mode": 'stop'})
                 return self.queue.put(self.valreturn)
@@ -2537,7 +3126,7 @@ class PostProcessor(object):
                                 tmp_ppdir = os.path.join(odir, ofilename)
                             metaresponse = cmtagmylar.run(location, issueid=issueid, comversion=vol_label, filename=tmp_ppdir, readingorder=readingorder, agerating=None)
                         except ImportError:
-                            logger.warn('%s comictaggerlib not found on system. Ensure the ENTIRE lib directory is located within mylar/lib/comictaggerlib/' % module)
+                            logger.warn('%s metatagging could not be loaded. Check ComicTagger is installed (pip install -r requirements.txt).' % module)
                             metaresponse = "fail"
 
                         if metaresponse == "fail":
@@ -2661,7 +3250,7 @@ class PostProcessor(object):
 
                     try:
                         self.sendnotify(comicname, issueyear=None, issuenumOG=issuenumber, annchk=annchk, module=module, imageFile=imageFile, issueid=issueid)
-                    except:
+                    except Exception:
                         pass
 
                     self.valreturn.append({"self.log": self.log,
@@ -2672,7 +3261,7 @@ class PostProcessor(object):
                 else:
                     try:
                         len(manual_arclist)
-                    except:
+                    except Exception:
                         manual_arclist = []
 
                     if tinfo['comiclocation'] is None:
@@ -2723,19 +3312,7 @@ class PostProcessor(object):
                 comicid = ml['ComicID']
                 issueid = ml['IssueID']
                 issuenumOG = ml['IssueNumber']
-                #check to see if file is still being written to.
-                while True:
-                    waiting = False
-                    try:
-                        ctime = max(os.path.getctime(ml['ComicLocation']), os.path.getmtime(ml['ComicLocation']))
-                        if time.time() > ctime > time.time() - 10:
-                            time.sleep(max(time.time() - ctime, 0))
-                            waiting = True
-                        else:
-                            break
-                    except:
-                        #file is no longer present in location / can't be accessed.
-                        break
+                wait_while_being_written(ml['ComicLocation'])
 
                 dupthis = helpers.duplicate_filecheck(ml['ComicLocation'], ComicID=comicid, IssueID=issueid)
                 if dupthis['action'] == 'dupe_src' or dupthis['action'] == 'dupe_file':
@@ -2906,7 +3483,7 @@ class PostProcessor(object):
                     if odir is None:
                         logger.fdebug('%s No root folder set.' % module)
                         odir = self.nzb_folder
-                except:
+                except Exception:
                     logger.error('%s unable to set root folder. Forcing it due to some error above most likely.' % module)
                     if os.path.isfile(self.nzb_folder) and self.nzb_folder.lower().endswith(self.extensions):
                         import ntpath
@@ -2926,6 +3503,30 @@ class PostProcessor(object):
                 logger.fdebug('%s odir: %s' % (module, odir))
                 logger.fdebug('%s ofilename: %s' % (module, ofilename))
 
+
+            # Don't file a cover-only release as the issue (see coveronly): with the series known, it is also
+            # compared with the series' other issues, which catches a cover with a few extra pages.
+            if mylar.CONFIG.IGNORE_COVERS is True:
+                src = ml['ComicLocation'] if ml is not None else os.path.join(odir, ofilename)
+                cover_reason = coveronly.cover_only_reason(src, comlocation)
+                if cover_reason:
+                    self._log("%s is not a whole issue - %s. Not post-processing it." % (os.path.basename(src), cover_reason))
+                    logger.warn('%s %s is not a whole issue of %s #%s - %s.' % (module, src, series, issuenum, cover_reason))
+                    self.failed_files += 1
+                    if ml is not None:
+                        # A file found by a folder scan: fail the download it came from, if it was snatched.
+                        self.fail_corrupt_download(src, reason='is cover-only (%s)' % cover_reason)
+                        self.valreturn.append({"self.log": self.log,
+                                               "mode": 'stop'})
+                    else:
+                        self.valreturn.append({"self.log":    self.log,
+                                               "mode":        'fail',
+                                               "issueid":     issueid,
+                                               "comicid":     comicid,
+                                               "comicname":   comicnzb['ComicName'],
+                                               "issuenumber": issuenzb['Issue_Number'],
+                                               "annchk":      annchk})
+                    return self.queue.put(self.valreturn)
 
             #if meta-tagging is not enabled, we need to declare the check as being fail
             #if meta-tagging is enabled, it gets changed just below to a default of pass
@@ -2988,7 +3589,7 @@ class PostProcessor(object):
                         pcheck = cmtagmylar.run(self.nzb_folder, issueid=issueid, comversion=vol_label, manual="yes", filename=ml['ComicLocation'], readingorder=readingorder, agerating=agerating)
 
                 except ImportError:
-                    logger.fdebug('%s comictaggerlib not found on system. Ensure the ENTIRE lib directory is located within mylar/lib/comictaggerlib/' % module)
+                    logger.fdebug('%s metatagging could not be loaded. Check ComicTagger is installed (pip install -r requirements.txt).' % module)
                     logger.fdebug('%s continuing with PostProcessing, but I am not using metadata.' % module)
                     pcheck = "fail"
 
@@ -3160,6 +3761,7 @@ class PostProcessor(object):
                     self._log("Post-Processing ABORTED.")
                     logger.error('%s Failed to %s %s: %s' % (module, mylar.CONFIG.FILE_OPTS, src, e))
                     logger.error('%s Post-Processing ABORTED' % module)
+                    self.drop_meta_copy(odir)
                     self.valreturn.append({"self.log": self.log,
                                            "mode": 'stop'})
                     return self.queue.put(self.valreturn)
@@ -3193,6 +3795,7 @@ class PostProcessor(object):
                 except Exception as e:
                     logger.error('%s Failed to %s %s: %s' % (module, mylar.CONFIG.FILE_OPTS, src, e))
                     logger.error('%s Post-Processing ABORTED.' %module)
+                    self.drop_meta_copy(odir)
                     self.failed_files +=1
                     self.valreturn.append({"self.log": self.log,
                                            "mode": 'stop'})
@@ -3252,12 +3855,8 @@ class PostProcessor(object):
                 logger.fdebug('writing: %s -- %s' % (newVal, ctrlVal))
                 myDB.upsert(updatetable, newVal, ctrlVal)
 
-            try:
-                if ml['IssueArcID']:
-                    pass
-            except Exception as e:
-                pass
-            else:
+            # story-arc handling runs only for items that carry an IssueArcID (manual-list entries for arc issues)
+            if isinstance(ml, dict) and 'IssueArcID' in ml:
                 try:
                     logger.info('Watchlist Story Arc match detected.')
                     logger.info(ml)
@@ -3281,10 +3880,9 @@ class PostProcessor(object):
                             logger.info('grdst:' + grdst)
                             checkdirectory = filechecker.validateAndCreateDirectory(grdst, True, module=module)
                             if not checkdirectory:
-                                logger.warn('%s Error trying to validate/create directory. Aborting this process at this time.' % module)
-                                self.valreturn.append({"self.log": self.log,
-                                                       "mode": 'stop'})
-                                return self.queue.put(self.valreturn)
+                                logger.warn('%s Error trying to validate/create story-arc directory %s - skipping this item.' % (module, grdst))
+                                self.failed_files += 1
+                                continue
 
                             if mylar.CONFIG.READ2FILENAME:
                                 logger.fdebug('%s readingorder#: %s' % (module, arcinfo['ReadingOrder']))
@@ -3311,8 +3909,8 @@ class PostProcessor(object):
                                 if not fileoperation:
                                     raise OSError
                             except Exception as e:
-                                logger.error('%s Failed to %s %s: %s' % (module, mylar.CONFIG.ARC_FILEOPS, grab_src, e))
-                                return
+                                logger.error('%s Failed to %s %s into story-arc folder: %s - skipping this arc.' % (module, mylar.CONFIG.ARC_FILEOPS, grab_src, e))
+                                continue
                         else:
                             grab_dst = dst
 
@@ -3482,13 +4080,19 @@ class FolderCheck():
             mylar.MONITOR_STATUS = 'Paused'
             helpers.job_management(write=True)
         else:
-            if mylar.APILOCK is True:
+            # Hold the post-processing lock for the whole check. Only checking it let a slow check overlap the
+            # next scheduled one (or an API/DDL run): both then processed the same files at once and their
+            # moves collided.
+            if not _acquire_apilock():
                 logger.info('%s Unable to initiate folder monitor as another process is currently using it or using post-processing.' % self.module)
                 return {'status': 'IN PROGRESS'}
-            helpers.job_management(write=True, job='Folder Monitor', current_run=helpers.utctimestamp(), status='Running')
-            mylar.MONITOR_STATUS = 'Running'
-            logger.info('%s Checking folder %s for newly snatched downloads' % (self.module, mylar.CONFIG.CHECK_FOLDER))
-            PostProcess = PostProcessor('Manual Run', mylar.CONFIG.CHECK_FOLDER, queue=self.queue)
-            result = PostProcess.Process()
-            logger.info('%s Finished checking for newly snatched downloads' % self.module)
-            helpers.job_management(write=True, job='Folder Monitor', last_run_completed=helpers.utctimestamp(), status='Waiting')
+            try:
+                helpers.job_management(write=True, job='Folder Monitor', current_run=helpers.utctimestamp(), status='Running')
+                mylar.MONITOR_STATUS = 'Running'
+                logger.info('%s Checking folder %s for newly snatched downloads' % (self.module, mylar.CONFIG.CHECK_FOLDER))
+                PostProcess = PostProcessor('Manual Run', mylar.CONFIG.CHECK_FOLDER, queue=self.queue)
+                PostProcess.Process()
+                logger.info('%s Finished checking for newly snatched downloads' % self.module)
+            finally:
+                mylar.APILOCK = False
+                helpers.job_management(write=True, job='Folder Monitor', last_run_completed=helpers.utctimestamp(), status='Waiting')

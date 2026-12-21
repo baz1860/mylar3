@@ -35,12 +35,17 @@ import datetime
 cmd_list = ['getIndex', 'getComic', 'getUpcoming', 'getWanted', 'getHistory',
             'getLogs', 'getAPI', 'clearLogs','findComic', 'addComic', 'delComic',
             'pauseComic', 'resumeComic', 'refreshComic', 'addIssue', 'recheckFiles',
-            'queueIssue', 'unqueueIssue', 'forceSearch', 'forceProcess', 'changeStatus',
+            'queueIssue', 'unqueueIssue', 'forceSearch', 'forceProcess', 'downloadFailed', 'changeStatus',
             'getVersion', 'checkGithub','shutdown', 'restart', 'update', 'changeBookType',
             'getComicInfo', 'getIssueInfo', 'getArt', 'downloadIssue', 'regenerateCovers',
             'refreshSeriesjson', 'seriesjsonListing', 'checkGlobalMessages',
             'listProviders', 'changeProvider', 'addProvider', 'delProvider',
             'downloadNZB', 'getReadList', 'getStoryArc', 'addStoryArc', 'listAnnualSeries']
+
+def _path_is_within(path, folder):
+    path, folder = os.path.realpath(path), os.path.realpath(folder)
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
 
 class Api(object):
 
@@ -132,9 +137,9 @@ class Api(object):
         cherrypy.response.headers['Content-Type'] = self.headers
         return json.dumps(response)
 
-    def _resultsFromQuery(self, query):
+    def _resultsFromQuery(self, query, args=None):
         myDB = db.DBConnection()
-        rows = myDB.select(query)
+        rows = myDB.select(query, args)
 
         results = []
 
@@ -155,18 +160,20 @@ class Api(object):
         elif kwargs['cmd'] == 'getAPI':
             self.apitype = 'normal'
         else:
+            is_api_key = encrypted.secret_matches(kwargs['apikey'], mylar.CONFIG.API_KEY)
+            is_sse_key = encrypted.secret_matches(kwargs['apikey'], mylar.SSE_KEY)
             if not mylar.CONFIG.API_ENABLED:
-                if kwargs['apikey'] != mylar.SSE_KEY:
+                if not is_sse_key:
                     self.data = self._failureResponse('API not enabled')
                     return
 
-            if kwargs['apikey'] != mylar.CONFIG.API_KEY and kwargs['apikey'] != mylar.SSE_KEY:
+            if not is_api_key and not is_sse_key:
                 self.data = self._failureResponse('Incorrect API key')
                 return
             else:
-                if kwargs['apikey'] == mylar.CONFIG.API_KEY:
+                if is_api_key:
                     self.apitype = 'normal'
-                elif kwargs['apikey'] == mylar.SSE_KEY:
+                elif is_sse_key:
                     self.apitype = 'sse'
                 self.apikey = kwargs.pop('apikey')
 
@@ -294,14 +301,14 @@ class Api(object):
         edc = encrypted.Encryptor(mylar.CONFIG.HTTP_PASSWORD)
         ed_chk = edc.decrypt_it()
         if mylar.CONFIG.ENCRYPT_PASSWORDS is True:
-            if username == ht_user and all([ed_chk['status'] is True, ed_chk['password'] == password]):
+            if encrypted.secret_matches(username, ht_user) and all([ed_chk['status'] is True, encrypted.secret_matches(password, ed_chk['password'])]):
                 self.data = self._successResponse(
                     {'apikey': mylar.CONFIG.API_KEY}
                 )
             else:
                 self.data = self._failureResponse('Incorrect username or password.')
         else:
-            if username == ht_user and password == mylar.CONFIG.HTTP_PASSWORD:
+            if encrypted.secret_matches(username, ht_user) and encrypted.secret_matches(password, mylar.CONFIG.HTTP_PASSWORD):
                 self.data = self._successResponse(
                     {'apikey': mylar.CONFIG.API_KEY}
                 )
@@ -340,24 +347,21 @@ class Api(object):
         else:
             self.id = kwargs['id']
 
-        comicQuery = "{select} WHERE ComicID='{id}' ORDER BY ComicSortName COLLATE NOCASE".format(
-            select = self._selectForComics(),
-            id = self.id
+        comicQuery = "{select} WHERE ComicID=? ORDER BY ComicSortName COLLATE NOCASE".format(
+            select = self._selectForComics()
         )
-        comic = self._resultsFromQuery(comicQuery)
+        comic = self._resultsFromQuery(comicQuery, [self.id])
 
-        issuesQuery = "{select} WHERE ComicID='{id}' ORDER BY Int_IssueNumber DESC".format(
-            select = self._selectForIssues(),
-            id = self.id
+        issuesQuery = "{select} WHERE ComicID=? ORDER BY Int_IssueNumber DESC".format(
+            select = self._selectForIssues()
         )
-        issues = self._resultsFromQuery(issuesQuery)
+        issues = self._resultsFromQuery(issuesQuery, [self.id])
 
         if mylar.CONFIG.ANNUALS_ON:
-            annualsQuery = "{select} WHERE ComicID='{id}'".format(
-                select = self._selectForAnnuals(),
-                id = self.id
+            annualsQuery = "{select} WHERE ComicID=?".format(
+                select = self._selectForAnnuals()
             )
-            annuals = self._resultsFromQuery(annualsQuery)
+            annuals = self._resultsFromQuery(annualsQuery, [self.id])
         else:
             annuals = []
 
@@ -452,15 +456,15 @@ class Api(object):
 
         try:
             myDB = db.DBConnection()
-            delchk = myDB.selectone(f"SELECT ComicName, ComicYear, ComicLocation FROM comics where ComicID='{self.id}'").fetchone()
+            delchk = myDB.selectone("SELECT ComicName, ComicYear, ComicLocation FROM comics where ComicID=?", [self.id]).fetchone()
             if not delchk:
                 logger.error('ComicID %s not found in watchlist.' %  self.id)
                 self.data = self._failureResponse('ComicID %s not found in watchlist.' % self.id)
                 return
             logger.fdebug('Deletion request received for %s (%s) [%s]' % (delchk['ComicName'], delchk['ComicYear'], self.id))
-            myDB.action(f"DELETE from comics WHERE ComicID='{self.id}'")
-            myDB.action(f"DELETE from issues WHERE ComicID='{self.id}'")
-            myDB.action(f"DELETE from upcoming WHERE ComicID='{self.id}'")
+            myDB.action("DELETE from comics WHERE ComicID=?", [self.id])
+            myDB.action("DELETE from issues WHERE ComicID=?", [self.id])
+            myDB.action("DELETE from upcoming WHERE ComicID=?", [self.id])
             if directory_del is True:
                 if os.path.exists(delchk['ComicLocation']):
                     shutil.rmtree(delchk['ComicLocation'])
@@ -602,7 +606,7 @@ class Api(object):
             if comicid.startswith('4050-'):
                 comicid = re.sub('4050-', '', comicid).strip()
 
-            chkdb = myDB.selectone(f"SELECT ComicName, ComicYear FROM comics WHERE ComicID='{comicid}'").fetchone()
+            chkdb = myDB.selectone("SELECT ComicName, ComicYear FROM comics WHERE ComicID=?", [comicid]).fetchone()
             if not chkdb:
                 notfound.append({'comicid': comicid})
             else:
@@ -638,7 +642,7 @@ class Api(object):
                 ref_line = 'for %s items (%s)' % (len(watch), watch)
 
             logger.warn('[API-refreshComic] Successfully background submitted refresh %s' % (ref_line))
-            self.data = self._successResponse('Refresh successfully submitted %s.' % (self.id, ref_line))
+            self.data = self._successResponse('Refresh successfully submitted %s.' % (ref_line,))
 
         return
 
@@ -663,7 +667,7 @@ class Api(object):
             booktype = booktype.lower()
 
         myDB = db.DBConnection()
-        btresp = myDB.selectone(f"SELECT ComicName, ComicYear, Type, Corrected_Type FROM Comics WHERE ComicID='{self.id}'").fetchone()
+        btresp = myDB.selectone("SELECT ComicName, ComicYear, Type, Corrected_Type FROM Comics WHERE ComicID=?", [self.id]).fetchone()
         if not btresp:
             self.data = self._failureResponse('Unable to locate ComicID %s within watchlist' % self.id)
             return
@@ -777,10 +781,16 @@ class Api(object):
             self.id = kwargs['id']
 
         myDB = db.DBConnection()
+        row = myDB.selectone('SELECT ComicID FROM issues WHERE IssueID=?', [self.id]).fetchone()
+        if row is None:
+            self.data = self._failureResponse('IssueID %s not found.' % self.id)
+            return
         controlValueDict = {'IssueID': self.id}
         newValueDict = {'Status': 'Wanted'}
         myDB.upsert("issues", newValueDict, controlValueDict)
-        search.searchforissue(self.id)
+        # Hand it to the search queue's priority lane and return. Searching here held the API call open for the
+        # whole search (minutes) whenever no other search happened to be running.
+        mylar.SEARCH_QUEUE.put({'issueid': self.id, 'comicid': row['ComicID']})
 
     def _unqueueIssue(self, **kwargs):
         if 'id' not in kwargs:
@@ -944,6 +954,52 @@ class Api(object):
             self.comicrn = True
         return
 
+    def _downloadFailed(self, **kwargs):
+        """A download client reports that a download failed (eg. its par2 repair failed), for clients that
+        Mylar can't ask itself - such as a blackhole client running a script once each job ends.
+        Params: nzb_name (the client's name for the download), nzb_folder (where its files are, optional),
+        nzb_file (the name of the .nzb file the client was given, optional), status ('failed' - the default -
+        or 'incomplete'), message (optional, for the log).
+        The first time a blackhole download fails, the same NZB is sent to the client again. After that the
+        still-Snatched download with that name is marked as failed, so it's never grabbed again, and with
+        automatic failed handling on the issue is searched for again."""
+        nzb_name = (kwargs.get('nzb_name') or '').strip()
+        if not nzb_name:
+            self.data = self._failureResponse('Missing parameter: nzb_name')
+            return
+        nzb_folder = kwargs.get('nzb_folder') or None
+        status = (kwargs.get('status') or 'failed').strip().lower()
+        if status not in ('failed', 'incomplete'):
+            self.data = self._failureResponse('Unknown status: %s (expected failed or incomplete)' % status)
+            return
+        message = kwargs.get('message') or ''
+
+        def result(handled, reason, issueid=None):
+            self.data = self._successResponse({'handled': handled, 'reason': reason, 'issueid': issueid})
+
+        if not mylar.CONFIG.FAILED_DOWNLOAD_HANDLING:
+            logger.info('[API-downloadFailed] %s reported as %s, but Failed Download Handling is disabled - ignoring it.' % (nzb_name, status))
+            return result(False, 'Failed Download Handling is disabled')
+        if status == 'incomplete' and nzb_folder and mylar.CONFIG.CHECK_FOLDER and _path_is_within(nzb_folder, mylar.CONFIG.CHECK_FOLDER):
+            # some articles were missing, but the files were still handed over - the folder monitor checks
+            # each file and fails the download only if a file really is damaged
+            return result(False, 'Left for the folder monitor to check the files')
+
+        row = mylar.PostProcessor.find_snatched_download_by_name(nzb_name)
+        if row is None and kwargs.get('nzb_file'):
+            # the name of the .nzb file the client was given - Mylar's own name for the download
+            row = mylar.PostProcessor.find_snatched_download_by_name(os.path.basename(kwargs['nzb_file']))
+        if row is None and nzb_folder:
+            row = mylar.PostProcessor.find_snatched_download_by_name(os.path.basename(os.path.normpath(nzb_folder)))
+        if row is None:
+            logger.info('[API-downloadFailed] %s reported as %s, but it does not match a download that is still Snatched.' % (nzb_name, status))
+            return result(False, 'No Snatched download matches that name')
+        reason = '%s reported as %s by the download client%s' % (nzb_name, status, (' (%s)' % message) if message else '')
+        issueid, retried = mylar.PostProcessor.retry_or_fail_snatched_download(row, reason)
+        if retried:
+            return result(True, 'Sent to the download client again', issueid)
+        return result(True, 'Marked as failed', issueid)
+
     def _getVersion(self, **kwargs):
         self.data = self._successResponse({
             'git_path': mylar.CONFIG.GIT_PATH,
@@ -991,11 +1047,8 @@ class Api(object):
         else:
             self.id = kwargs['id']
 
-        query = '{select} WHERE ComicID = {comic_id}'.format(
-            select=self._selectForComics(),
-            comic_id=self.id
-        )
-        results = self._resultsFromQuery(query)
+        query = '{select} WHERE ComicID = ?'.format(select=self._selectForComics())
+        results = self._resultsFromQuery(query, [self.id])
         if len(results) == 1:
             self.data = self._successResponse(
                 results
@@ -1010,11 +1063,8 @@ class Api(object):
         else:
             self.id = kwargs['id']
 
-        query = '{select} WHERE IssueID = {issue_id}'.format(
-            select=self._selectForIssues(),
-            issue_id=self.id
-        )
-        results = self._resultsFromQuery(query)
+        query = '{select} WHERE IssueID = ?'.format(select=self._selectForIssues())
+        results = self._resultsFromQuery(query, [self.id])
         if len(results) == 1:
             self.data = self._successResponse(
                 results
@@ -1041,15 +1091,15 @@ class Api(object):
                 return
         else:
             # If we cant find the image, lets check the db for a url.
-            comic = self._resultsFromQuery(f"SELECT * from comics WHERE ComicID='{self.id}'")
+            comic = self._resultsFromQuery("SELECT * from comics WHERE ComicID=?", [self.id])
 
             # Try every img url in the db
             try:
                 img = urllib.request.urlopen(comic[0]['ComicImageURL']).read()
-            except:
+            except Exception:
                 try:
                     img = urllib.request.urlopen(comic[0]['ComicImageALTURL']).read()
-                except:
+                except Exception:
                     pass
 
             if img:
@@ -1106,7 +1156,7 @@ class Api(object):
 
         self.id = id
         # Fetch a list of dicts from issues table
-        i = self._resultsFromQuery(f"SELECT * from issues WHERE issueID='{self.id}'")
+        i = self._resultsFromQuery("SELECT * from issues WHERE issueID=?", [self.id])
 
         if not len(i):
             self.data = self._failureResponse('Couldnt find a issue with issueID %s' % self.id)
@@ -1120,7 +1170,7 @@ class Api(object):
         # Check the issue is downloaded
         if issuelocation is not None:
             # Find the comic location
-            comic = self._resultsFromQuery(f"SELECT * from comics WHERE comicID='{issue['ComicID']}'")[0]
+            comic = self._resultsFromQuery("SELECT * from comics WHERE comicID=?", [issue['ComicID']])[0]
             comiclocation = comic.get('ComicLocation')
             f = os.path.join(comiclocation, issuelocation)
             if not os.path.isfile(f):
@@ -1167,14 +1217,16 @@ class Api(object):
                 self.data = self._resultsFromQuery("SELECT StoryArcID, StoryArc, MAX(ReadingOrder) AS HighestOrder from storyarcs GROUP BY StoryArcID ORDER BY StoryArc")
         else:
             self.id = kwargs['id']
-            self.data = self._resultsFromQuery(f"SELECT StoryArc, ReadingOrder, ComicID, ComicName, IssueNumber, IssueID, \
-                                               IssueDate, IssueName, IssuePublisher from storyarcs WHERE StoryArcID='{self.id}' ORDER BY ReadingOrder")
+            self.data = self._resultsFromQuery("SELECT StoryArc, ReadingOrder, ComicID, ComicName, IssueNumber, IssueID, \
+                                               IssueDate, IssueName, IssuePublisher from storyarcs WHERE StoryArcID=? ORDER BY ReadingOrder", [self.id])
         return
 
     def _addStoryArc(self, **kwargs):
         issuecount = 0
         if not 'id' in kwargs:
-            self.id = 'C%04d' % random.randint(1, 9999)
+            existing = set(r['StoryArcID'] for r in self._resultsFromQuery("SELECT DISTINCT StoryArcID FROM storyarcs WHERE StoryArcID LIKE 'C%'"))
+            # a clash would add these issues to an existing arc
+            self.id = helpers.unique_id(lambda: 'C%04d' % random.randint(1, 9999), existing)
             if not 'storyarcname' in kwargs:
                 self.data = self._failureResponse('You need to provide either id or storyarcname')
                 return
@@ -1182,7 +1234,10 @@ class Api(object):
                 storyarcname = kwargs.pop('storyarcname')
         else:
             self.id = kwargs.pop('id')
-            arc = self._resultsFromQuery(f"SELECT * from storyarcs WHERE StoryArcID='{self.id}' ORDER by ReadingOrder")
+            arc = self._resultsFromQuery("SELECT * from storyarcs WHERE StoryArcID=? ORDER by ReadingOrder", [self.id])
+            if not arc:
+                self.data = self._failureResponse('No story arc found with id %s' % self.id)
+                return
             storyarcname = arc[0]['StoryArc']
             issuecount = len(arc)
         if not 'issues' in kwargs and not 'arclist' in kwargs:
@@ -1869,9 +1924,9 @@ class REST(object):
         def __init__(self):
             pass
 
-        def _dic_from_query(self, query):
+        def _dic_from_query(self, query, args=None):
             myDB = db.DBConnection()
-            rows = myDB.select(query)
+            rows = myDB.select(query, args)
 
             rows_as_dic = []
 
@@ -1902,9 +1957,9 @@ class REST(object):
         def __init__(self):
             pass
 
-        def _dic_from_query(self, query):
+        def _dic_from_query(self, query, args=None):
             myDB = db.DBConnection()
-            rows = myDB.select(query)
+            rows = myDB.select(query, args)
 
             rows_as_dic = []
 
@@ -1938,10 +1993,10 @@ class REST(object):
                     else:
                         return('No Comic with the ID %s :-(' % comic_id)
                 elif issuemode == 'issues':
-                    self.issues = self._dic_from_query(f"SELECT * from issues where comicid='{comic_id}'")
+                    self.issues = self._dic_from_query("SELECT * from issues where comicid=?", [comic_id])
                     return json.dumps(self.issues, ensure_ascii=False)
                 elif issuemode == 'issue' and issue_id is not None:
-                    self.issues = self._dic_from_query(f"SELECT * from issues where comicid='{comic_id}' and issueid='{issue_id}'")
+                    self.issues = self._dic_from_query("SELECT * from issues where comicid=? and issueid=?", [comic_id, issue_id])
                     return json.dumps(self.issues, ensure_ascii=False)
                 else:
                     return('Nothing to do.')

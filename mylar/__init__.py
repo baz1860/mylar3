@@ -35,6 +35,7 @@ import locale
 import re
 import random
 
+from mylar.searchqueue import SearchQueue
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
@@ -51,6 +52,7 @@ from mylar.queues import (
 )
 
 import mylar.config
+from mylar import maintenance, versioncheck
 
 #these are the globals that are runtime-based (ie. not config-valued at all)
 #they are referenced in other modules just as mylar.VARIABLE (instead of mylar.CONFIG.VARIABLE)
@@ -152,7 +154,7 @@ JD2POOL = None
 SNATCHED_QUEUE = queue.Queue()
 NZB_QUEUE = queue.Queue()
 PP_QUEUE = queue.Queue()
-SEARCH_QUEUE = queue.Queue()
+SEARCH_QUEUE = SearchQueue()  # requested searches run before the bulk Wanted sweep
 DDL_QUEUE = queue.Queue()
 JD2_QUEUE = queue.Queue()
 RETURN_THE_NZBQUEUE = queue.Queue()
@@ -251,6 +253,71 @@ BACKENDSTATUS_WS = 'up'
 BACKENDSTATUS_CV = 'up'
 PROVIDER_STATUS = {}
 
+IMPRINTS_URL = 'https://mylarcomics.github.io/publisher_imprints/imprints.json'
+IMPRINTS_MAX_AGE = 24 * 3600
+
+
+def _valid_imprints(data):
+    return isinstance(data, dict) and isinstance(data.get('publishers'), list)
+
+
+def _fetch_imprints(pub_path):
+    """Download the publisher -> imprint listing and save it to pub_path. Returns it, or None."""
+    try:
+        req_pub = requests.get(IMPRINTS_URL, verify=True, timeout=30)
+        req_pub.raise_for_status()
+        data = req_pub.json()
+    except (requests.exceptions.RequestException, ValueError) as e:
+        logger.warn('[IMPRINT_LOADS] Unable to retrieve publisher imprints listing at this time. Error: %s' % e)
+        return None
+    if not _valid_imprints(data):
+        logger.warn('[IMPRINT_LOADS] Retrieved publisher imprints listing is not in the expected format - ignoring it.')
+        return None
+    try:
+        with open(pub_path, 'w', encoding='utf-8') as outfile:
+            json.dump(data, outfile, indent=4, ensure_ascii=False)
+    except OSError as e:
+        logger.warn('[IMPRINT_LOADS] Unable to write imprints.json to %s (using it for this run only). Error: %s' % (pub_path, e))
+    else:
+        logger.fdebug('Successfully written imprints.json file to %s' % pub_path)
+    return data
+
+
+def _read_imprints(pub_path):
+    try:
+        with open(pub_path, encoding='utf-8') as json_file:
+            data = json.load(json_file)
+    except (OSError, ValueError) as e:
+        logger.warn('[IMPRINT_LOADS] Unable to read publisher imprint file %s: %s' % (pub_path, e))
+        return None
+    return data if _valid_imprints(data) else None
+
+
+def load_publisher_imprints(pub_path):
+    """Return the publisher -> imprint listing, refreshing the local copy when it is missing, empty,
+    unreadable or older than a day. A stale local copy is still used when the refresh fails.
+    Returns None when no listing is available at all."""
+    try:
+        age = time.time() - os.path.getmtime(pub_path)   # when the listing was last written
+        size = os.path.getsize(pub_path)
+    except OSError:
+        age, size = None, 0
+
+    if size == 0:
+        logger.info('[IMPRINT_LOADS] No data for publisher imprints locally. Retrieving up-to-date listing')
+        return _fetch_imprints(pub_path)
+    if age > IMPRINTS_MAX_AGE:
+        logger.info('[IMPRINT_LOADS] Publisher imprint listing found, but possibly stale ( > 24hrs). Retrieving up-to-date listing')
+        data = _fetch_imprints(pub_path)
+        if data is not None:
+            return data
+    logger.info('[IMPRINT_LOADS] Loading Publisher imprints data from local file.')
+    data = _read_imprints(pub_path)
+    if data is None and age <= IMPRINTS_MAX_AGE:
+        logger.info('[IMPRINT_LOADS] Local publisher imprint file is unusable. Retrieving up-to-date listing')
+        data = _fetch_imprints(pub_path)
+    return data
+
 
 def initialize(config_file):
     with INIT_LOCK:
@@ -309,7 +376,7 @@ def initialize(config_file):
                 LOCAL_IP = s.getsockname()[0]
                 s.close()
                 logger.info('Successfully discovered local IP and locking it in as : ' + str(LOCAL_IP))
-            except:
+            except Exception:
                 logger.warn('Unable to determine local IP')
                 LOCAL_IP = CONFIG.HTTP_HOST
 
@@ -380,38 +447,7 @@ def initialize(config_file):
 
         #load in the imprint json here.
         try:
-            pub_path = os.path.join(mylar.CONFIG.CACHE_DIR, 'imprints.json')
-            if os.path.exists(pub_path):
-                if os.path.getsize(pub_path) > 0:
-                    filetime = max(os.path.getctime(pub_path), os.path.getmtime(pub_path))
-                    pub_diff = ((time.time() - filetime) / 3600)
-                    if pub_diff > 24:
-                        logger.info('[IMPRINT_LOADS] Publisher imprint listing found, but possibly stale ( > 24hrs). Retrieving up-to-date listing')
-                        req_pub = requests.get('https://mylarcomics.github.io/publisher_imprints/imprints.json', verify=True)
-                        try:
-                            json_pub = req_pub.json()
-                            with open(pub_path, 'w', encoding='utf-8') as outfile:
-                                json.dump(json_pub, outfile, indent=4, ensure_ascii=False)
-                        except (OSError, json.JSONDecodeError, requests.exceptions.RequestException) as e:
-                            logger.warn('[IMPRINT_LOADS] Unable to retrieve publisher imprints listing at this time. Error: %s' % e)
-                        except Exception as e:
-                            logger.error('Unable to write imprints.json to %s. Error returned: %s' % (pub_path, e))
-                        else:
-                            logger.fdebug('Successfully written imprints.json file to %s' % pub_path)
-                    
-                    logger.info('[IMPRINT_LOADS] Loading Publisher imprints data from local file.')
-                    try:
-                        with open(pub_path) as json_file:
-                            PUBLISHER_IMPRINTS = json.load(json_file)
-                    except (OSError, json.JSONDecodeError) as e:
-                        logger.error('Error reading publisher imprint file - %s. Going to retrieve a new listing...' % e)
-                    except Exception as e:
-                        logger.error('General error attempting to read file - %s. Going to retrieve a new listing...' % e)
-                else:
-                    logger.error('Error reading publisher imprint file - invalid filesize. Going to retrieve a new listing...')
-            else:
-                logger.info('[IMPRINT_LOADS] No data for publisher imprints locally. Retrieving up-to-date listing')
-
+            PUBLISHER_IMPRINTS = load_publisher_imprints(os.path.join(mylar.CONFIG.CACHE_DIR, 'imprints.json'))
         except Exception as e:
             logger.warn('[IMPRINT_LOADS] Unable to load publisher -> imprint file. Error: %s' % e)
             PUBLISHER_IMPRINTS = None
@@ -610,6 +646,13 @@ def start():
                 queue_schedule('jd2_queue', 'start')
                 mylar.JD2_QUEUE.put('startup')
 
+            if CONFIG.ENABLE_DDL is True:
+                try:
+                    from mylar.queues.ddl import recover_interrupted_downloads
+                    recover_interrupted_downloads()
+                except Exception as e:
+                    logger.warn('[DDL-RECOVERY] Unable to requeue interrupted downloads: %s' % e)
+
             helpers.latestdate_fix()
 
             if CONFIG.ALT_PULL == 2:
@@ -625,7 +668,7 @@ def start():
             try:
                 if SCHED_WEEKLY_LAST:
                     pass
-            except:
+            except Exception:
                 SCHED_WEEKLY_LAST = None
 
             weektimestamp = helpers.utctimestamp()
@@ -848,6 +891,7 @@ def dbcheck():
     c.execute('CREATE TABLE IF NOT EXISTS importresults (impID TEXT, ComicName TEXT, ComicYear TEXT, Status TEXT, ImportDate TEXT, ComicFilename TEXT, ComicLocation TEXT, WatchMatch TEXT, DisplayName TEXT, SRID TEXT, ComicID TEXT, IssueID TEXT, Volume TEXT, IssueNumber TEXT, DynamicName TEXT)')
     c.execute('CREATE TABLE IF NOT EXISTS readlist (IssueID TEXT, ComicName TEXT, Issue_Number TEXT, Status TEXT, DateAdded TEXT, Location TEXT, inCacheDir TEXT, SeriesYear TEXT, ComicID TEXT, StatusChange TEXT)')
     c.execute('CREATE TABLE IF NOT EXISTS annuals (IssueID TEXT, Issue_Number TEXT, IssueName TEXT, IssueDate TEXT, Status TEXT, ComicID TEXT, GCDComicID TEXT, Location TEXT, ComicSize TEXT, Int_IssueNumber INT, ComicName TEXT, ReleaseDate TEXT, DigitalDate TEXT, ReleaseComicID TEXT, ReleaseComicName TEXT, IssueDate_Edit TEXT, DateAdded TEXT, Deleted INT DEFAULT 0)')
+    c.execute('CREATE TABLE IF NOT EXISTS ddl_misscache (IssueID TEXT UNIQUE, ComicID TEXT, LastSearched REAL, Misses INTEGER)')
     c.execute('CREATE TABLE IF NOT EXISTS rssdb (Title TEXT UNIQUE, Link TEXT, Pubdate TEXT, Site TEXT, Size TEXT, Issue_Number TEXT, ComicName TEXT)')
     c.execute('CREATE TABLE IF NOT EXISTS futureupcoming (ComicName TEXT, IssueNumber TEXT, ComicID TEXT, IssueID TEXT, IssueDate TEXT, Publisher TEXT, Status TEXT, DisplayComicName TEXT, weeknumber TEXT, year TEXT)')
     c.execute('CREATE TABLE IF NOT EXISTS failed (ID TEXT, Status TEXT, ComicID TEXT, IssueID TEXT, Provider TEXT, ComicName TEXT, Issue_Number TEXT, NZBName TEXT, DateFailed TEXT)')
@@ -869,9 +913,12 @@ def dbcheck():
     c.execute('CREATE INDEX IF NOT EXISTS issues_id on issues(IssueID)')
     c.execute('CREATE INDEX IF NOT EXISTS comics_id on comics(ComicID)')
 
-    #might enable these at a later date.
-    #c.execute('''PRAGMA synchronous = EXTRA''')
-    #c.execute('''PRAGMA journal_mode = WAL''')
+    # WAL lets the web interface keep reading while background jobs write. It is not safe on network
+    # filesystems (NFS/SMB), so it can be turned off with db_wal_mode = False in config.ini.
+    try:
+        c.execute('PRAGMA journal_mode = %s' % ('WAL' if mylar.CONFIG.DB_WAL_MODE else 'DELETE'))
+    except sqlite3.OperationalError as e:
+        logger.warn('[DB] Unable to set journal mode: %s' % e)
 
     #add in the late players to the game....
 
@@ -1657,6 +1704,25 @@ def dbcheck():
             c.execute("UPDATE nzblog SET PROVIDER = 'DDL(GetComics)' WHERE PROVIDER = 'ddl'")
             c.execute("UPDATE rssdb SET site = 'DDL(GetComics)' WHERE site = 'DDL'")
             c.execute("UPDATE ddl_info SET site = 'DDL(GetComics)' WHERE site is NULL")
+
+    # indexes for the most common lookups (created last so any columns added above already exist)
+    db_indexes = [('issues_comicid', 'issues', 'ComicID'),
+                  ('issues_status', 'issues', 'Status'),
+                  ('annuals_comicid', 'annuals', 'ComicID'),
+                  ('annuals_issueid', 'annuals', 'IssueID'),
+                  ('storyarcs_storyarcid', 'storyarcs', 'StoryArcID'),
+                  ('storyarcs_issuearcid', 'storyarcs', 'IssueArcID'),
+                  ('storyarcs_issueid', 'storyarcs', 'IssueID'),
+                  ('nzblog_issueid', 'nzblog', 'IssueID'),
+                  ('snatched_issueid', 'snatched', 'IssueID'),
+                  ('upcoming_comicid', 'upcoming', 'ComicID'),
+                  ('weekly_week_year', 'weekly', 'weeknumber, year'),
+                  ('weekly_comicid', 'weekly', 'ComicID')]
+    for index_name, table, columns in db_indexes:
+        try:
+            c.execute('CREATE INDEX IF NOT EXISTS %s on %s(%s)' % (index_name, table, columns))
+        except sqlite3.OperationalError as e:
+            logger.warn('[DB-INDEX] Unable to create index %s on %s(%s): %s' % (index_name, table, columns, e))
 
     conn.commit()
     c.close()
